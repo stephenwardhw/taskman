@@ -49,23 +49,118 @@ async function startServer() {
 
   app.use(express.json({ limit: '1mb' }));
 
-  const extractBearer = (req: Request): string | null => {
+  const SESSION_COOKIE_NAME = 'taskman_session';
+  const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  const parseCookies = (cookieHeader: string | undefined): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!cookieHeader) return out;
+    for (const part of cookieHeader.split(';')) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = part.slice(0, eqIdx).trim();
+      const val = part.slice(eqIdx + 1).trim();
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+    return out;
+  };
+
+  const isHttpsRequest = (req: Request): boolean => {
+    const xfp = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim().toLowerCase();
+    return req.secure || xfp === 'https';
+  };
+
+  const setSessionCookie = (req: Request, res: Response, rawToken: string) => {
+    const isHttps = isHttpsRequest(req);
+    if (isHttps) {
+      res.cookie(SESSION_COOKIE_NAME, rawToken, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitioned: true,
+        path: '/',
+        maxAge: SESSION_TTL_MS,
+      });
+    } else {
+      res.cookie(SESSION_COOKIE_NAME, rawToken, {
+        httpOnly: true,
+        secure: false,
+        sameSite: 'lax',
+        path: '/',
+        maxAge: SESSION_TTL_MS,
+      });
+    }
+  };
+
+  const clearSessionCookie = (req: Request, res: Response) => {
+    const isHttps = isHttpsRequest(req);
+    if (isHttps) {
+      res.clearCookie(SESSION_COOKIE_NAME, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitioned: true,
+        path: '/',
+      });
+    } else {
+      res.clearCookie(SESSION_COOKIE_NAME, {
+        httpOnly: true,
+        secure: false,
+        sameSite: 'lax',
+        path: '/',
+      });
+    }
+  };
+
+  const verifyCookieCsrf = (req: Request): boolean => {
+    if (req.headers['x-requested-with'] === 'taskman') return true;
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin) {
+      try {
+        const originHost = new URL(origin).host;
+        const expectedHost =
+          (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || '';
+        return Boolean(expectedHost && originHost === expectedHost);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const extractSessionToken = (req: Request): { token: string | null; source: 'bearer' | 'cookie' | null } => {
     const header = req.headers.authorization;
-    if (!header || !header.startsWith('Bearer ')) return null;
-    const tok = header.slice(7).trim();
-    return tok || null;
+    if (header && header.startsWith('Bearer ')) {
+      const tok = header.slice(7).trim();
+      if (tok) return { token: tok, source: 'bearer' };
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieTok = cookies[SESSION_COOKIE_NAME];
+    if (cookieTok) return { token: cookieTok, source: 'cookie' };
+    return { token: null, source: null };
   };
 
   const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     try {
-      const token = extractBearer(req);
+      const { token, source } = extractSessionToken(req);
       if (!token) {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
+      if (source === 'cookie' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+        if (!verifyCookieCsrf(req)) {
+          res.status(403).json({ error: 'Invalid request origin.' });
+          return;
+        }
+      }
       const tokenHash = hashToken(token);
       const user = await store.getSessionUser(tokenHash);
       if (!user) {
+        clearSessionCookie(req, res);
         res.status(401).json({ error: 'Session expired or invalid.' });
         return;
       }
@@ -113,8 +208,17 @@ async function startServer() {
   app.get('/api/auth/status', async (req, res, next) => {
     try {
       const count = await store.countUsers();
+      let user: UserPublic | null = null;
+      const { token } = extractSessionToken(req);
+      if (token) {
+        user = await store.getSessionUser(hashToken(token));
+        if (!user) {
+          clearSessionCookie(req, res);
+        }
+      }
       res.json({
         needsBootstrap: count === 0,
+        user,
         vpn: evaluateVpnAccess(req),
       });
     } catch (err) {
@@ -150,7 +254,7 @@ async function startServer() {
       await seedStarterWorkspace(store, adminUser);
 
       const rawToken = generateToken(32);
-      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
       await store.createSession(
         adminUser.id,
         hashToken(rawToken),
@@ -159,6 +263,7 @@ async function startServer() {
         req.headers['user-agent'] || ''
       );
 
+      setSessionCookie(req, res, rawToken);
       res.status(201).json({ token: rawToken, user: adminUser });
     } catch (err) {
       next(err);
@@ -196,7 +301,7 @@ async function startServer() {
       });
 
       const rawToken = generateToken(32);
-      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
       await store.createSession(
         user.id,
         hashToken(rawToken),
@@ -205,6 +310,7 @@ async function startServer() {
         req.headers['user-agent'] || ''
       );
 
+      setSessionCookie(req, res, rawToken);
       res.status(201).json({ token: rawToken, user });
     } catch (err) {
       next(err);
@@ -232,7 +338,7 @@ async function startServer() {
 
       const updated = await store.updateUser(userRecord.id, { lastLoginAt: new Date().toISOString() });
       const rawToken = generateToken(32);
-      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
       await store.createSession(
         userRecord.id,
         hashToken(rawToken),
@@ -241,6 +347,7 @@ async function startServer() {
         req.headers['user-agent'] || ''
       );
 
+      setSessionCookie(req, res, rawToken);
       res.json({ token: rawToken, user: updated });
     } catch (err) {
       next(err);
@@ -252,6 +359,7 @@ async function startServer() {
       if (req.authTokenHash) {
         await store.deleteSession(req.authTokenHash);
       }
+      clearSessionCookie(req, res);
       res.json({ ok: true });
     } catch (err) {
       next(err);

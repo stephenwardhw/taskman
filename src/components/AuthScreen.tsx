@@ -46,7 +46,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (needsBootstrap) {
         const res = await fetch('/api/auth/bootstrap-admin', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'taskman' },
           body: JSON.stringify({ email, name, password }),
         });
         const data = await res.json();
@@ -59,7 +60,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (mode === 'login') {
         const res = await fetch('/api/auth/login', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'taskman' },
           body: JSON.stringify({ email, password }),
         });
         const data = await res.json();
@@ -71,7 +73,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (mode === 'register') {
         const res = await fetch('/api/auth/register', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'taskman' },
           body: JSON.stringify({ email, name, password }),
         });
         const data = await res.json();

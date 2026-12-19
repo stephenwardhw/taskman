@@ -112,8 +112,9 @@ export default function App() {
   const [bootLoading, setBootLoading] = useState(true);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
 
-  // Bearer token held strictly in React memory (never localStorage)
+  // Optional Bearer token in memory; primary persistence uses HttpOnly database-backed session cookies
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [sessionAuthenticated, setSessionAuthenticated] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
   const [offlineModeActive, setOfflineModeActive] = useState(false);
 
@@ -152,27 +153,45 @@ export default function App() {
       if (init?.body && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
+      headers.set('X-Requested-With', 'taskman');
       if (authToken) {
         headers.set('Authorization', `Bearer ${authToken}`);
       }
-      return fetch(path, { ...init, headers });
+      return fetch(path, { ...init, credentials: 'include', headers });
     },
     [authToken]
   );
 
-  // Initial server status check
+  // Initial server status & persistent session restoration
   useEffect(() => {
     let active = true;
     (async () => {
       if (!isOnline) {
+        const snap = loadOfflineSnapshot();
+        if (snap && active) {
+          setCurrentUser(snap.user);
+          setLists(snap.lists);
+          setTodos(snap.todos);
+          setPendingOps(snap.pendingOps);
+          setSelectedListId(snap.lists[0]?.id || null);
+          setSessionAuthenticated(false);
+          setOfflineModeActive(true);
+        }
         if (active) setBootLoading(false);
         return;
       }
       try {
-        const res = await fetch('/api/auth/status');
+        const res = await fetch('/api/auth/status', { credentials: 'include' });
         if (res.ok) {
-          const data = (await res.json()) as { needsBootstrap: boolean };
-          if (active) setNeedsBootstrap(data.needsBootstrap);
+          const data = (await res.json()) as { needsBootstrap: boolean; user?: UserPublic | null };
+          if (active) {
+            setNeedsBootstrap(data.needsBootstrap);
+            if (data.user) {
+              setCurrentUser(data.user);
+              setSessionAuthenticated(true);
+              setOfflineModeActive(false);
+            }
+          }
         }
       } catch {
         // Offline / server unreachable
@@ -198,7 +217,7 @@ export default function App() {
   }, [currentUser, lists, todos, pendingOps]);
 
   const refreshWorkspace = useCallback(async () => {
-    if (!authToken || !isOnline) return;
+    if (!sessionAuthenticated || !isOnline) return;
     setWorkspaceError(null);
     try {
       const [listsRes, todosRes, dirRes] = await Promise.all([
@@ -208,6 +227,7 @@ export default function App() {
       ]);
       if (listsRes.status === 401) {
         setAuthToken(null);
+        setSessionAuthenticated(false);
         setCurrentUser(null);
         return;
       }
@@ -228,10 +248,10 @@ export default function App() {
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Unable to sync with server.');
     }
-  }, [authToken, isOnline, apiFetch]);
+  }, [sessionAuthenticated, isOnline, apiFetch]);
 
   const flushOfflineQueue = useCallback(async () => {
-    if (!authToken || !isOnline || pendingOps.length === 0 || syncing) return;
+    if (!sessionAuthenticated || !isOnline || pendingOps.length === 0 || syncing) return;
     setSyncing(true);
     try {
       const { remainingOps } = await syncPendingOperations(pendingOps, apiFetch);
@@ -240,11 +260,11 @@ export default function App() {
     } finally {
       setSyncing(false);
     }
-  }, [authToken, isOnline, pendingOps, syncing, apiFetch, refreshWorkspace]);
+  }, [sessionAuthenticated, isOnline, pendingOps, syncing, apiFetch, refreshWorkspace]);
 
   // Initial load & auto-sync when authenticated + online
   useEffect(() => {
-    if (!authToken || !currentUser || !isOnline) return;
+    if (!sessionAuthenticated || !currentUser || !isOnline) return;
     const snap = loadOfflineSnapshot(currentUser.id);
     if (snap && snap.pendingOps.length > 0) {
       setPendingOps(snap.pendingOps);
@@ -258,20 +278,21 @@ export default function App() {
     } else {
       refreshWorkspace();
     }
-  }, [authToken, currentUser, isOnline, apiFetch, refreshWorkspace]);
+  }, [sessionAuthenticated, currentUser, isOnline, apiFetch, refreshWorkspace]);
 
   // Auto-flush queued mutations when reconnecting
   useEffect(() => {
-    if (isOnline && authToken && pendingOps.length > 0) {
+    if (isOnline && sessionAuthenticated && pendingOps.length > 0) {
       flushOfflineQueue();
     }
-  }, [isOnline, authToken, pendingOps.length, flushOfflineQueue]);
+  }, [isOnline, sessionAuthenticated, pendingOps.length, flushOfflineQueue]);
 
   const handleAuthenticated = (token: string, user: UserPublic) => {
     if (typeof window !== 'undefined' && window.location.search.includes('resetToken')) {
       window.history.replaceState({}, '', '/');
     }
-    setAuthToken(token);
+    setAuthToken(token || null);
+    setSessionAuthenticated(true);
     setCurrentUser(user);
     setOfflineModeActive(false);
     setViewSection('tasks');
@@ -285,11 +306,12 @@ export default function App() {
     setTodos(snap.todos);
     setPendingOps(snap.pendingOps);
     setSelectedListId(snap.lists[0]?.id || null);
+    setSessionAuthenticated(false);
     setOfflineModeActive(true);
   };
 
   const handleSignOut = async () => {
-    if (authToken && isOnline) {
+    if (sessionAuthenticated && isOnline) {
       try {
         await apiFetch('/api/auth/logout', { method: 'POST' });
       } catch {
@@ -298,6 +320,7 @@ export default function App() {
     }
     clearLastUserPointer();
     setAuthToken(null);
+    setSessionAuthenticated(false);
     setCurrentUser(null);
     setOfflineModeActive(false);
     setLists([]);
@@ -354,7 +377,7 @@ export default function App() {
     if (!activeList || !currentUser) return;
 
     if (editingTodo) {
-      if (isOnline && authToken) {
+      if (isOnline && sessionAuthenticated) {
         const res = await apiFetch(`/api/todos/${editingTodo.id}`, {
           method: 'PATCH',
           body: JSON.stringify(payload),
@@ -381,7 +404,7 @@ export default function App() {
     }
 
     const newId = crypto.randomUUID();
-    if (isOnline && authToken) {
+    if (isOnline && sessionAuthenticated) {
       const res = await apiFetch(`/api/lists/${activeList.id}/todos`, {
         method: 'POST',
         body: JSON.stringify({ id: newId, ...payload }),
@@ -445,7 +468,7 @@ export default function App() {
       )
     );
 
-    if (isOnline && authToken) {
+    if (isOnline && sessionAuthenticated) {
       const res = await apiFetch(`/api/todos/${node.id}/complete`, {
         method: 'PATCH',
         body: JSON.stringify({ completed: nextCompleted }),
@@ -474,7 +497,7 @@ export default function App() {
       const idsToDelete = collectDescendantSet(todos, deleteTodoTarget.id);
       idsToDelete.add(deleteTodoTarget.id);
 
-      if (isOnline && authToken) {
+      if (isOnline && sessionAuthenticated) {
         const res = await apiFetch(`/api/todos/${deleteTodoTarget.id}`, { method: 'DELETE' });
         if (!res.ok) {
           const data = await res.json();
@@ -511,7 +534,7 @@ export default function App() {
     if (!currentUser) return;
 
     if (editingList) {
-      if (isOnline && authToken) {
+      if (isOnline && sessionAuthenticated) {
         const res = await apiFetch(`/api/lists/${editingList.id}`, {
           method: 'PATCH',
           body: JSON.stringify({
@@ -573,7 +596,7 @@ export default function App() {
       return;
     }
 
-    if (isOnline && authToken) {
+    if (isOnline && sessionAuthenticated) {
       const res = await apiFetch('/api/lists', {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -626,7 +649,7 @@ export default function App() {
     if (!deleteListTarget) return;
     setDeleteBusy(true);
     try {
-      if (isOnline && authToken) {
+      if (isOnline && sessionAuthenticated) {
         const res = await apiFetch(`/api/lists/${deleteListTarget.id}`, { method: 'DELETE' });
         if (!res.ok) {
           const data = await res.json();
@@ -693,7 +716,7 @@ export default function App() {
   };
 
   const handleRotateIcalToken = async () => {
-    if (!isOnline || !authToken) return;
+    if (!isOnline || !sessionAuthenticated) return;
     const res = await apiFetch('/api/auth/rotate-ical-token', { method: 'POST' });
     if (res.ok) {
       const data = (await res.json()) as { user: UserPublic };
@@ -943,13 +966,13 @@ export default function App() {
               <span>
                 {!isOnline
                   ? `Offline mode active${pendingOps.length > 0 ? ` · ${pendingOps.length} queued change(s)` : ''}`
-                  : offlineModeActive && !authToken
+                  : offlineModeActive && !sessionAuthenticated
                     ? 'Viewing cached offline workspace. Sign in to sync changes with MySQL.'
                     : workspaceError || `${pendingOps.length} offline change(s) ready to sync.`}
               </span>
             </div>
 
-            {isOnline && !authToken && offlineModeActive && (
+            {isOnline && !sessionAuthenticated && offlineModeActive && (
               <button
                 type="button"
                 onClick={() => setCurrentUser(null)}
@@ -959,7 +982,7 @@ export default function App() {
               </button>
             )}
 
-            {isOnline && authToken && pendingOps.length > 0 && (
+            {isOnline && sessionAuthenticated && pendingOps.length > 0 && (
               <button
                 type="button"
                 disabled={syncing}
@@ -1298,7 +1321,7 @@ export default function App() {
         editingList={editingList}
         currentUserId={currentUser.id}
         directory={directory}
-        isOnline={isOnline && Boolean(authToken)}
+        isOnline={isOnline && sessionAuthenticated}
         onClose={() => setListModalOpen(false)}
         onSave={handleSaveList}
         onRequestDeleteList={(list) => setDeleteListTarget(list)}
@@ -1309,7 +1332,7 @@ export default function App() {
         open={calendarModalOpen}
         user={currentUser}
         scheduledCount={scheduledCount}
-        isOnline={isOnline && Boolean(authToken)}
+        isOnline={isOnline && sessionAuthenticated}
         onClose={() => setCalendarModalOpen(false)}
         onRotateToken={handleRotateIcalToken}
       />
