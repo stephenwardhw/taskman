@@ -97,13 +97,48 @@ export function buildTodoTree(todos: TodoItem[]): TodoTreeNode[] {
 }
 
 export type TaskFilterStatus = 'all' | 'active' | 'completed';
+export type TaskDueStatus = 'overdue' | 'due' | 'upcoming' | 'unscheduled';
+
+export function getTaskDueStatus(
+  todo: Pick<TodoItem, 'startDate' | 'startTime'>,
+  now: Date = new Date()
+): TaskDueStatus {
+  if (!todo.startDate) return 'unscheduled';
+  const yy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const todayLocal = `${yy}-${mm}-${dd}`;
+
+  if (todo.startDate < todayLocal) return 'overdue';
+  if (todo.startDate > todayLocal) return 'upcoming';
+
+  if (todo.startTime) {
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    const nowTime = `${hh}:${min}`;
+    if (todo.startTime < nowTime) return 'overdue';
+  }
+  return 'due';
+}
+
+export function isTaskDueOrOverdue(
+  todo: Pick<TodoItem, 'startDate' | 'startTime'>,
+  now: Date = new Date()
+): boolean {
+  const status = getTaskDueStatus(todo, now);
+  return status === 'overdue' || status === 'due';
+}
 
 export function filterTodoTree(
   nodes: TodoTreeNode[],
   query: string,
-  status: TaskFilterStatus
+  status: TaskFilterStatus,
+  options?: { dueOrOverdueOnly?: boolean; now?: Date }
 ): TodoTreeNode[] {
   const q = query.trim().toLowerCase();
+  const dueOrOverdueOnly = Boolean(options?.dueOrOverdueOnly);
+  const now = options?.now || new Date();
+
   const matchesSelf = (node: TodoTreeNode) => {
     const matchesText =
       !q ||
@@ -112,12 +147,13 @@ export function filterTodoTree(
       (node.completedByName || '').toLowerCase().includes(q);
     const matchesStatus =
       status === 'all' || (status === 'active' ? !node.completed : node.completed);
-    return matchesText && matchesStatus;
+    const matchesDue = !dueOrOverdueOnly || isTaskDueOrOverdue(node, now);
+    return matchesText && matchesStatus && matchesDue;
   };
 
   const out: TodoTreeNode[] = [];
   for (const node of nodes) {
-    const filteredChildren = filterTodoTree(node.children, query, status);
+    const filteredChildren = filterTodoTree(node.children, query, status, { dueOrOverdueOnly, now });
     if (matchesSelf(node) || filteredChildren.length > 0) {
       out.push({ ...node, children: filteredChildren });
     }

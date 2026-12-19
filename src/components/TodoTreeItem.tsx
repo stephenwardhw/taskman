@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Calendar, Check, ChevronDown, ChevronRight, Clock, Pencil, Plus, Repeat, Trash2, UserCheck } from 'lucide-react';
 import type { TodoTreeNode } from '../types/taskman.ts';
 import { formatRepeatSummary } from '../utils/recurrence.ts';
-import { formatDurationHours, formatOwnDuration } from '../utils/taskTree.ts';
+import { formatDurationHours, formatOwnDuration, getTaskDueStatus } from '../utils/taskTree.ts';
 
 interface TodoTreeItemProps {
   node: TodoTreeNode;
@@ -28,6 +28,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
   const ownDur = formatOwnDuration(node.durationValue, node.durationUnit);
   const subtreeDur = node.subtreeDurationHours > 0 ? formatDurationHours(node.subtreeDurationHours) : null;
   const repeatText = formatRepeatSummary(node);
+  const dueStatus = !node.completed ? getTaskDueStatus(node) : 'unscheduled';
 
   const formatCompletedAt = (iso: string | null): string => {
     if (!iso) return '';
@@ -106,11 +107,28 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
 
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500">
               {node.startDate && (
-                <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  <Calendar className="h-3.5 w-3.5 text-slate-400" />
+                <span
+                  className={`inline-flex items-center gap-1 font-mono tabular-nums ${
+                    dueStatus === 'overdue'
+                      ? 'text-red-600 font-semibold'
+                      : dueStatus === 'due'
+                        ? 'text-amber-700 font-medium'
+                        : ''
+                  }`}
+                >
+                  <Calendar
+                    className={`h-3.5 w-3.5 ${
+                      dueStatus === 'overdue'
+                        ? 'text-red-500'
+                        : dueStatus === 'due'
+                          ? 'text-amber-600'
+                          : 'text-slate-400'
+                    }`}
+                  />
                   <span>
                     {node.startDate}
                     {node.startTime ? ` ${node.startTime}` : ''}
+                    {dueStatus === 'overdue' ? ' · Overdue' : dueStatus === 'due' ? ' · Due today' : ''}
                   </span>
                 </span>
               )}

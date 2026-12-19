@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowUpRight, CheckCircle2, FolderKanban, Plus, Search } from 'lucide-react';
 import type { TaskList, TodoItem, TodoTreeNode } from '../types/taskman.ts';
-import { buildTodoTree, filterTodoTree } from '../utils/taskTree.ts';
+import { buildTodoTree, filterTodoTree, isTaskDueOrOverdue } from '../utils/taskTree.ts';
 import { TodoTreeItem } from './TodoTreeItem.tsx';
 
 interface OverviewPageProps {
@@ -26,23 +26,29 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   onRequestDeleteTodo,
 }) => {
   const [includeCompleted, setIncludeCompleted] = useState(false);
+  const [dueOrOverdueOnly, setDueOrOverdueOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   const metrics = useMemo(() => {
+    const now = new Date();
     const total = todos.length;
     const completed = todos.filter((t) => t.completed).length;
     const active = total - completed;
-    const scheduledActive = todos.filter((t) => !t.completed && Boolean(t.startDate)).length;
-    return { total, completed, active, scheduledActive };
+    const dueOrOverdueActive = todos.filter((t) => !t.completed && isTaskDueOrOverdue(t, now)).length;
+    return { total, completed, active, dueOrOverdueActive };
   }, [todos]);
 
   const listGroups = useMemo(() => {
+    const now = new Date();
     const statusFilter = includeCompleted ? 'all' : 'active';
     return lists
       .map((list) => {
         const listTodos = todos.filter((t) => t.listId === list.id);
         const tree = buildTodoTree(listTodos);
-        const visibleTree = filterTodoTree(tree, searchQuery, statusFilter);
+        const visibleTree = filterTodoTree(tree, searchQuery, statusFilter, {
+          dueOrOverdueOnly,
+          now,
+        });
         const activeCount = listTodos.filter((t) => !t.completed).length;
         const completedCount = listTodos.length - activeCount;
         const canEdit = list.myPermission === 'owner' || list.myPermission === 'editor';
@@ -56,7 +62,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         };
       })
       .filter((group) => group.visibleTree.length > 0);
-  }, [lists, todos, includeCompleted, searchQuery]);
+  }, [lists, todos, includeCompleted, dueOrOverdueOnly, searchQuery]);
 
   if (lists.length === 0) {
     return (
@@ -95,9 +101,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           </p>
         </div>
         <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <p className="text-xs font-semibold text-slate-500">Scheduled Active</p>
+          <p className="text-xs font-semibold text-slate-500">Due or Overdue</p>
           <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
-            {metrics.scheduledActive}
+            {metrics.dueOrOverdueActive}
           </p>
         </div>
         <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -110,7 +116,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 
       {/* Controls Card */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-md">
             <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
             <input
@@ -122,26 +128,49 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={includeCompleted}
-            onClick={() => setIncludeCompleted((prev) => !prev)}
-            className="min-h-[42px] inline-flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
-          >
-            <span>Include completed tasks</span>
-            <span
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                includeCompleted ? 'bg-blue-600' : 'bg-slate-300'
-              }`}
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={dueOrOverdueOnly}
+              onClick={() => setDueOrOverdueOnly((prev) => !prev)}
+              className="min-h-[42px] inline-flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
             >
+              <span>Due or overdue only</span>
               <span
-                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                  includeCompleted ? 'translate-x-4.5' : 'translate-x-1'
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  dueOrOverdueOnly ? 'bg-blue-600' : 'bg-slate-300'
                 }`}
-              />
-            </span>
-          </button>
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    dueOrOverdueOnly ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={includeCompleted}
+              onClick={() => setIncludeCompleted((prev) => !prev)}
+              className="min-h-[42px] inline-flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              <span>Include completed tasks</span>
+              <span
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  includeCompleted ? 'bg-blue-600' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    includeCompleted ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -152,26 +181,41 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           <p className="mt-3 text-sm font-semibold text-slate-900">
             {searchQuery.trim()
               ? 'No matching tasks found'
-              : includeCompleted
-                ? 'No tasks across any list yet'
-                : 'No active tasks at the moment'}
+              : dueOrOverdueOnly
+                ? 'No due or overdue tasks right now'
+                : includeCompleted
+                  ? 'No tasks across any list yet'
+                  : 'No active tasks at the moment'}
           </p>
           <p className="mt-1 text-xs text-slate-500">
             {searchQuery.trim()
-              ? 'Try clearing the search query or including completed tasks.'
-              : !includeCompleted && metrics.completed > 0
-                ? `${metrics.completed} completed task(s) are hidden. Toggle "Include completed tasks" above to review them.`
-                : 'Open a task list to create a new task.'}
+              ? 'Try clearing the search query or adjusting the toggles above.'
+              : dueOrOverdueOnly
+                ? 'All scheduled tasks due today or earlier are clear, or remaining active tasks are unscheduled or upcoming.'
+                : !includeCompleted && metrics.completed > 0
+                  ? `${metrics.completed} completed task(s) are hidden. Toggle "Include completed tasks" above to review them.`
+                  : 'Open a task list to create a new task.'}
           </p>
-          {!includeCompleted && metrics.completed > 0 && !searchQuery.trim() && (
-            <button
-              type="button"
-              onClick={() => setIncludeCompleted(true)}
-              className="mt-4 min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Show Completed Tasks ({metrics.completed})
-            </button>
-          )}
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            {dueOrOverdueOnly && (
+              <button
+                type="button"
+                onClick={() => setDueOrOverdueOnly(false)}
+                className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Show All Active Tasks
+              </button>
+            )}
+            {!includeCompleted && metrics.completed > 0 && !searchQuery.trim() && (
+              <button
+                type="button"
+                onClick={() => setIncludeCompleted(true)}
+                className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Show Completed Tasks ({metrics.completed})
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="space-y-5">
