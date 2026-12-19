@@ -187,12 +187,24 @@ class MySqlStore implements DatabaseStore {
   }
 
   async init(): Promise<void> {
+    const isLoopback = ['127.0.0.1', 'localhost', '::1'].includes(this.host.toLowerCase());
+    const useSsl = process.env.MYSQL_SSL === 'true';
+    const allowPublicKeyRetrieval =
+      process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL === 'true' ||
+      (isLoopback && process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL !== 'false');
+
+    const sslConfig = useSsl
+      ? { rejectUnauthorized: process.env.MYSQL_SSL_REJECT_UNAUTHORIZED !== 'false' }
+      : undefined;
+
     const adminConn = await mysql.createConnection({
       host: this.host,
       port: this.port,
       user: this.user,
       password: this.password,
       connectTimeout: 4000,
+      ...(sslConfig ? { ssl: sslConfig } : {}),
+      ...(allowPublicKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
     });
     try {
       await adminConn.query(
@@ -211,6 +223,8 @@ class MySqlStore implements DatabaseStore {
       waitForConnections: true,
       connectionLimit: 10,
       timezone: 'Z',
+      ...(sslConfig ? { ssl: sslConfig } : {}),
+      ...(allowPublicKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
     });
 
     await this.pool.query(`
