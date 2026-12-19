@@ -26,11 +26,11 @@ import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog.tsx';
 import { ListModal } from './components/ListModal.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { TaskModal } from './components/TaskModal.tsx';
+import type { TaskSavePayload } from './components/TaskModal.tsx';
 import { TaskmanLogo } from './components/TaskmanLogo.tsx';
 import { TodoTreeItem } from './components/TodoTreeItem.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import type {
-  DurationUnit,
   ShareMode,
   SharePermission,
   TaskList,
@@ -46,6 +46,7 @@ import {
   syncPendingOperations,
 } from './utils/offlineSync.ts';
 import type { OfflineOperation } from './utils/offlineSync.ts';
+import { computeNextRepeatDate, shouldSpawnNextOccurrence } from './utils/recurrence.ts';
 import { buildTodoTree, formatDurationHours } from './utils/taskTree.ts';
 
 type ViewSection = 'tasks' | 'lists' | 'admin' | 'account';
@@ -365,15 +366,7 @@ export default function App() {
   const scheduledCount = useMemo(() => todos.filter((t) => Boolean(t.startDate)).length, [todos]);
 
   // Mutation handlers (online + offline queue)
-  const handleSaveTask = async (payload: {
-    title: string;
-    notes: string;
-    parentId: string | null;
-    startDate: string | null;
-    startTime: string | null;
-    durationValue: number | null;
-    durationUnit: DurationUnit;
-  }) => {
+  const handleSaveTask = async (payload: TaskSavePayload) => {
     if (!activeList || !currentUser) return;
 
     if (editingTodo) {
@@ -424,6 +417,14 @@ export default function App() {
         startTime: payload.startTime,
         durationValue: payload.durationValue,
         durationUnit: payload.durationUnit,
+        repeatFrequency: payload.repeatFrequency,
+        repeatWeekdays: payload.repeatWeekdays,
+        repeatMonthDays: payload.repeatMonthDays,
+        repeatYearMonth: payload.repeatYearMonth,
+        repeatYearDay: payload.repeatYearDay,
+        repeatEndCount: payload.repeatEndCount,
+        repeatOccurrence: 1,
+        repeatSpawned: false,
         completed: false,
         completedByUserId: null,
         completedByName: null,
@@ -451,10 +452,12 @@ export default function App() {
     if (!currentUser || !canEditActiveList) return;
     const nextCompleted = !node.completed;
     const now = new Date().toISOString();
+    const shouldSpawn = nextCompleted && shouldSpawnNextOccurrence(node);
+    const nextTodoId = shouldSpawn ? crypto.randomUUID() : undefined;
 
-    // Optimistic update recording who completed it
-    setTodos((prev) =>
-      prev.map((t) =>
+    // Optimistic update recording who completed it (and next occurrence if repeatable)
+    setTodos((prev) => {
+      const updated = prev.map((t) =>
         t.id === node.id
           ? {
               ...t,
@@ -462,20 +465,46 @@ export default function App() {
               completedByUserId: nextCompleted ? currentUser.id : null,
               completedByName: nextCompleted ? currentUser.name : null,
               completedAt: nextCompleted ? now : null,
+              repeatSpawned: nextCompleted ? shouldSpawn || t.repeatSpawned : t.repeatSpawned,
               updatedAt: now,
             }
           : t
-      )
-    );
+      );
+      if (shouldSpawn && nextTodoId) {
+        updated.push({
+          ...node,
+          id: nextTodoId,
+          startDate: computeNextRepeatDate(node),
+          repeatOccurrence: node.repeatOccurrence + 1,
+          repeatSpawned: false,
+          completed: false,
+          completedByUserId: null,
+          completedByName: null,
+          completedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      return updated;
+    });
 
     if (isOnline && sessionAuthenticated) {
       const res = await apiFetch(`/api/todos/${node.id}/complete`, {
         method: 'PATCH',
-        body: JSON.stringify({ completed: nextCompleted }),
+        body: JSON.stringify({ completed: nextCompleted, nextTodoId }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { todo: TodoItem };
-        setTodos((prev) => prev.map((t) => (t.id === node.id ? data.todo : t)));
+        const data = (await res.json()) as { todo: TodoItem; nextTodo: TodoItem | null };
+        setTodos((prev) => {
+          const mapped = prev.map((t) => (t.id === node.id ? data.todo : t));
+          if (data.nextTodo) {
+            const exists = mapped.some((t) => t.id === data.nextTodo!.id);
+            return exists
+              ? mapped.map((t) => (t.id === data.nextTodo!.id ? data.nextTodo! : t))
+              : [...mapped, data.nextTodo];
+          }
+          return mapped;
+        });
       }
     } else {
       setPendingOps((prev) => [
@@ -484,7 +513,7 @@ export default function App() {
           id: crypto.randomUUID(),
           createdAt: now,
           type: 'toggle_complete',
-          payload: { todoId: node.id, completed: nextCompleted },
+          payload: { todoId: node.id, completed: nextCompleted, nextTodoId },
         },
       ]);
     }

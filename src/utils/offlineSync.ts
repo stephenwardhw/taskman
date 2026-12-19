@@ -1,4 +1,13 @@
-import type { DurationUnit, ShareMode, SharePermission, TaskList, TodoItem, UserPublic } from '../types/taskman.ts';
+import type {
+  DurationUnit,
+  RepeatFrequency,
+  ShareMode,
+  SharePermission,
+  TaskList,
+  TodoItem,
+  UserPublic,
+  WeekdayCode,
+} from '../types/taskman.ts';
 
 export type OfflineOperation =
   | {
@@ -47,6 +56,12 @@ export type OfflineOperation =
         startTime: string | null;
         durationValue: number | null;
         durationUnit: DurationUnit;
+        repeatFrequency: RepeatFrequency;
+        repeatWeekdays: WeekdayCode[];
+        repeatMonthDays: number[];
+        repeatYearMonth: number | null;
+        repeatYearDay: number | null;
+        repeatEndCount: number | null;
       };
     }
   | {
@@ -62,13 +77,19 @@ export type OfflineOperation =
         startTime?: string | null;
         durationValue?: number | null;
         durationUnit?: DurationUnit;
+        repeatFrequency?: RepeatFrequency;
+        repeatWeekdays?: WeekdayCode[];
+        repeatMonthDays?: number[];
+        repeatYearMonth?: number | null;
+        repeatYearDay?: number | null;
+        repeatEndCount?: number | null;
       };
     }
   | {
       id: string;
       createdAt: string;
       type: 'toggle_complete';
-      payload: { todoId: string; completed: boolean };
+      payload: { todoId: string; completed: boolean; nextTodoId?: string };
     }
   | {
       id: string;
@@ -176,7 +197,10 @@ export async function syncPendingOperations(
       } else if (op.type === 'toggle_complete') {
         const res = await apiFetch(`/api/todos/${op.payload.todoId}/complete`, {
           method: 'PATCH',
-          body: JSON.stringify({ completed: op.payload.completed }),
+          body: JSON.stringify({
+            completed: op.payload.completed,
+            nextTodoId: op.payload.nextTodoId,
+          }),
         });
         if (!res.ok && res.status !== 404) throw new Error('Sync failed');
         syncedCount++;

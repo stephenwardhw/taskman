@@ -1,4 +1,35 @@
 import type { TaskList, TodoItem, UserPublic } from '../src/types/taskman.ts';
+import { formatRepeatSummary } from '../src/utils/recurrence.ts';
+
+function buildIcsRrule(todo: TodoItem): string | null {
+  if (!todo.startDate || todo.repeatFrequency === 'none' || todo.repeatSpawned) {
+    return null;
+  }
+
+  let remainingCount: number | null = null;
+  if (todo.repeatEndCount !== null) {
+    remainingCount = todo.repeatEndCount - todo.repeatOccurrence + 1;
+    if (remainingCount <= 1 && todo.completed) {
+      return null;
+    }
+    remainingCount = Math.max(1, remainingCount);
+  }
+
+  const parts: string[] = [`FREQ=${todo.repeatFrequency.toUpperCase()}`];
+  if (todo.repeatFrequency === 'weekly' && todo.repeatWeekdays.length > 0) {
+    parts.push(`BYDAY=${todo.repeatWeekdays.join(',')}`);
+  } else if (todo.repeatFrequency === 'monthly' && todo.repeatMonthDays.length > 0) {
+    parts.push(`BYMONTHDAY=${todo.repeatMonthDays.join(',')}`);
+  } else if (todo.repeatFrequency === 'yearly') {
+    if (todo.repeatYearMonth) parts.push(`BYMONTH=${todo.repeatYearMonth}`);
+    if (todo.repeatYearDay) parts.push(`BYMONTHDAY=${todo.repeatYearDay}`);
+  }
+
+  if (remainingCount !== null) {
+    parts.push(`COUNT=${remainingCount}`);
+  }
+  return parts.join(';');
+}
 
 function escapeIcsText(value: string): string {
   return value
@@ -124,6 +155,11 @@ export function buildUserIcsFeed(
       lines.push(`DTEND;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`);
     }
 
+    const rrule = buildIcsRrule(todo);
+    if (rrule) {
+      lines.push(`RRULE:${rrule}`);
+    }
+
     const summaryPrefix = todo.completed ? '[Done] ' : '';
     lines.push(`SUMMARY:${escapeIcsText(`${summaryPrefix}${todo.title}`)}`);
 
@@ -134,6 +170,10 @@ export function buildUserIcsFeed(
     }
     if (todo.durationValue) {
       descParts.push(`Duration: ${todo.durationValue} ${todo.durationUnit}`);
+    }
+    const repeatSummary = formatRepeatSummary(todo);
+    if (repeatSummary) {
+      descParts.push(`Schedule: ${repeatSummary}`);
     }
     if (todo.completed && todo.completedByName) {
       descParts.push(`Completed by: ${todo.completedByName}`);

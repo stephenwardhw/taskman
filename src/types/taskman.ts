@@ -2,6 +2,8 @@ export type UserRole = 'user' | 'admin';
 export type ShareMode = 'private' | 'shared_users' | 'all_users';
 export type SharePermission = 'viewer' | 'editor';
 export type DurationUnit = 'hours' | 'days';
+export type RepeatFrequency = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
+export type WeekdayCode = 'SU' | 'MO' | 'TU' | 'WE' | 'TH' | 'FR' | 'SA';
 
 export interface UserPublic {
   id: string;
@@ -48,6 +50,14 @@ export interface TodoItem {
   startTime: string | null;
   durationValue: number | null;
   durationUnit: DurationUnit;
+  repeatFrequency: RepeatFrequency;
+  repeatWeekdays: WeekdayCode[];
+  repeatMonthDays: number[];
+  repeatYearMonth: number | null;
+  repeatYearDay: number | null;
+  repeatEndCount: number | null;
+  repeatOccurrence: number;
+  repeatSpawned: boolean;
   completed: boolean;
   completedByUserId: string | null;
   completedByName: string | null;

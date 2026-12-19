@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Calendar, Check, ChevronDown, ChevronRight, Clock, Pencil, Plus, Trash2, UserCheck } from 'lucide-react';
+import { Calendar, Check, ChevronDown, ChevronRight, Clock, Pencil, Plus, Repeat, Trash2, UserCheck } from 'lucide-react';
 import type { TodoTreeNode } from '../types/taskman.ts';
+import { formatRepeatSummary } from '../utils/recurrence.ts';
 import { formatDurationHours, formatOwnDuration } from '../utils/taskTree.ts';
 
 interface TodoTreeItemProps {
@@ -26,6 +27,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
   const hasChildren = node.children.length > 0;
   const ownDur = formatOwnDuration(node.durationValue, node.durationUnit);
   const subtreeDur = node.subtreeDurationHours > 0 ? formatDurationHours(node.subtreeDurationHours) : null;
+  const repeatText = formatRepeatSummary(node);
 
   const formatCompletedAt = (iso: string | null): string => {
     if (!iso) return '';
@@ -133,9 +135,21 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
                 </span>
               )}
 
+              {repeatText && (
+                <span className="inline-flex items-center gap-1 text-slate-600">
+                  {(node.startDate || ownDur || (hasChildren && subtreeDur) || hasChildren) && (
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                  )}
+                  <Repeat className="h-3.5 w-3.5 text-slate-400" />
+                  <span>{repeatText}</span>
+                </span>
+              )}
+
               {node.completed && node.completedByName && (
                 <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                  {(node.startDate || ownDur || hasChildren) && <span aria-hidden="true" className="text-slate-300">·</span>}
+                  {(node.startDate || ownDur || hasChildren || repeatText) && (
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                  )}
                   <UserCheck className="h-3.5 w-3.5" />
                   <span>
                     Completed by {node.completedByName}

@@ -4,6 +4,7 @@ import path from 'node:path';
 import mysql from 'mysql2/promise';
 import type {
   DurationUnit,
+  RepeatFrequency,
   ShareMode,
   SharePermission,
   TaskList,
@@ -11,7 +12,15 @@ import type {
   TodoItem,
   UserPublic,
   UserRole,
+  WeekdayCode,
 } from '../src/types/taskman.ts';
+import {
+  computeNextRepeatDate,
+  normalizeMonthDays,
+  normalizeRecurrenceRule,
+  normalizeWeekdays,
+  shouldSpawnNextOccurrence,
+} from '../src/utils/recurrence.ts';
 import { generateToken, hashPassword } from './security.ts';
 
 export interface StoredUser extends UserPublic {
@@ -71,6 +80,14 @@ export interface CreateTodoInput {
   startTime: string | null;
   durationValue: number | null;
   durationUnit: DurationUnit;
+  repeatFrequency?: RepeatFrequency;
+  repeatWeekdays?: WeekdayCode[];
+  repeatMonthDays?: number[];
+  repeatYearMonth?: number | null;
+  repeatYearDay?: number | null;
+  repeatEndCount?: number | null;
+  repeatOccurrence?: number;
+  repeatSpawned?: boolean;
   createdByUserId: string;
   sortOrder?: number;
 }
@@ -83,6 +100,12 @@ export interface UpdateTodoInput {
   startTime?: string | null;
   durationValue?: number | null;
   durationUnit?: DurationUnit;
+  repeatFrequency?: RepeatFrequency;
+  repeatWeekdays?: WeekdayCode[];
+  repeatMonthDays?: number[];
+  repeatYearMonth?: number | null;
+  repeatYearDay?: number | null;
+  repeatEndCount?: number | null;
   sortOrder?: number;
 }
 
@@ -130,8 +153,9 @@ export interface DatabaseStore {
     todoId: string,
     completed: boolean,
     actorId: string | null,
-    actorName: string | null
-  ): Promise<TodoItem | null>;
+    actorName: string | null,
+    nextTodoId?: string
+  ): Promise<{ todo: TodoItem | null; nextTodo: TodoItem | null }>;
   deleteTodoCascade(todoId: string): Promise<number>;
   getStats(): Promise<{ users: number; lists: number; todos: number; completedTodos: number }>;
 }
@@ -304,6 +328,14 @@ class MySqlStore implements DatabaseStore {
         start_time VARCHAR(5) NULL,
         duration_value DOUBLE NULL,
         duration_unit ENUM('hours', 'days') NOT NULL DEFAULT 'hours',
+        repeat_frequency ENUM('none', 'daily', 'weekly', 'monthly', 'yearly') NOT NULL DEFAULT 'none',
+        repeat_weekdays VARCHAR(64) NULL,
+        repeat_month_days VARCHAR(128) NULL,
+        repeat_year_month TINYINT NULL,
+        repeat_year_day TINYINT NULL,
+        repeat_end_count INT NULL,
+        repeat_occurrence INT NOT NULL DEFAULT 1,
+        repeat_spawned TINYINT(1) NOT NULL DEFAULT 0,
         completed TINYINT(1) NOT NULL DEFAULT 0,
         completed_by_user_id VARCHAR(36) NULL,
         completed_by_name VARCHAR(150) NULL,
@@ -320,6 +352,51 @@ class MySqlStore implements DatabaseStore {
         FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    const [colRows] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'todos'`,
+      [this.database]
+    );
+    const existingCols = new Set(colRows.map((r) => String(r.COLUMN_NAME)));
+    const todoMigrations: Array<{ col: string; ddl: string }> = [
+      {
+        col: 'repeat_frequency',
+        ddl: "ALTER TABLE todos ADD COLUMN repeat_frequency ENUM('none', 'daily', 'weekly', 'monthly', 'yearly') NOT NULL DEFAULT 'none' AFTER duration_unit",
+      },
+      {
+        col: 'repeat_weekdays',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_weekdays VARCHAR(64) NULL AFTER repeat_frequency',
+      },
+      {
+        col: 'repeat_month_days',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_month_days VARCHAR(128) NULL AFTER repeat_weekdays',
+      },
+      {
+        col: 'repeat_year_month',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_year_month TINYINT NULL AFTER repeat_month_days',
+      },
+      {
+        col: 'repeat_year_day',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_year_day TINYINT NULL AFTER repeat_year_month',
+      },
+      {
+        col: 'repeat_end_count',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_end_count INT NULL AFTER repeat_year_day',
+      },
+      {
+        col: 'repeat_occurrence',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_occurrence INT NOT NULL DEFAULT 1 AFTER repeat_end_count',
+      },
+      {
+        col: 'repeat_spawned',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_spawned TINYINT(1) NOT NULL DEFAULT 0 AFTER repeat_occurrence',
+      },
+    ];
+    for (const mig of todoMigrations) {
+      if (!existingCols.has(mig.col)) {
+        await this.pool.query(mig.ddl);
+      }
+    }
   }
 
   private mapUser(row: Record<string, unknown>): StoredUser {
@@ -641,7 +718,25 @@ class MySqlStore implements DatabaseStore {
     return res.affectedRows > 0;
   }
 
+  private parseJsonArray(val: unknown): unknown[] {
+    if (Array.isArray(val)) return val;
+    if (typeof val === 'string' && val.trim()) {
+      try {
+        const parsed = JSON.parse(val);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return val.split(',').map((s) => s.trim()).filter(Boolean);
+      }
+    }
+    return [];
+  }
+
   private mapTodo(row: Record<string, unknown>): TodoItem {
+    const rawFreq = row.repeat_frequency;
+    const repeatFrequency: RepeatFrequency =
+      rawFreq === 'daily' || rawFreq === 'weekly' || rawFreq === 'monthly' || rawFreq === 'yearly'
+        ? rawFreq
+        : 'none';
     return {
       id: String(row.id),
       listId: String(row.list_id),
@@ -652,6 +747,14 @@ class MySqlStore implements DatabaseStore {
       startTime: row.start_time ? String(row.start_time) : null,
       durationValue: row.duration_value !== null && row.duration_value !== undefined ? Number(row.duration_value) : null,
       durationUnit: (row.duration_unit === 'days' ? 'days' : 'hours') as DurationUnit,
+      repeatFrequency,
+      repeatWeekdays: normalizeWeekdays(this.parseJsonArray(row.repeat_weekdays)),
+      repeatMonthDays: normalizeMonthDays(this.parseJsonArray(row.repeat_month_days)),
+      repeatYearMonth: row.repeat_year_month !== null && row.repeat_year_month !== undefined ? Number(row.repeat_year_month) : null,
+      repeatYearDay: row.repeat_year_day !== null && row.repeat_year_day !== undefined ? Number(row.repeat_year_day) : null,
+      repeatEndCount: row.repeat_end_count !== null && row.repeat_end_count !== undefined ? Number(row.repeat_end_count) : null,
+      repeatOccurrence: row.repeat_occurrence !== null && row.repeat_occurrence !== undefined ? Math.max(1, Number(row.repeat_occurrence)) : 1,
+      repeatSpawned: Boolean(row.repeat_spawned),
       completed: Boolean(row.completed),
       completedByUserId: row.completed_by_user_id ? String(row.completed_by_user_id) : null,
       completedByName: row.completed_by_name ? String(row.completed_by_name) : null,
@@ -692,12 +795,29 @@ class MySqlStore implements DatabaseStore {
   async createTodo(input: CreateTodoInput): Promise<TodoItem> {
     const id = input.id || crypto.randomUUID();
     const ts = toMySqlDatetime(nowIso());
+    const rec = normalizeRecurrenceRule({
+      repeatFrequency: input.repeatFrequency,
+      repeatWeekdays: input.repeatWeekdays,
+      repeatMonthDays: input.repeatMonthDays,
+      repeatYearMonth: input.repeatYearMonth,
+      repeatYearDay: input.repeatYearDay,
+      repeatEndCount: input.repeatEndCount,
+    });
+    const repeatOccurrence =
+      input.repeatOccurrence && Number.isInteger(input.repeatOccurrence) && input.repeatOccurrence >= 1
+        ? input.repeatOccurrence
+        : 1;
+    const repeatSpawned = input.repeatSpawned ? 1 : 0;
+
     await this.pool.query(
       `INSERT INTO todos (
         id, list_id, parent_id, title, notes, start_date, start_time,
-        duration_value, duration_unit, completed, completed_by_user_id, completed_by_name,
+        duration_value, duration_unit,
+        repeat_frequency, repeat_weekdays, repeat_month_days, repeat_year_month,
+        repeat_year_day, repeat_end_count, repeat_occurrence, repeat_spawned,
+        completed, completed_by_user_id, completed_by_name,
         completed_at, created_by_user_id, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
       [
         id,
         input.listId,
@@ -708,6 +828,14 @@ class MySqlStore implements DatabaseStore {
         input.startTime,
         input.durationValue,
         input.durationUnit,
+        rec.repeatFrequency,
+        rec.repeatWeekdays.length ? JSON.stringify(rec.repeatWeekdays) : null,
+        rec.repeatMonthDays.length ? JSON.stringify(rec.repeatMonthDays) : null,
+        rec.repeatYearMonth,
+        rec.repeatYearDay,
+        rec.repeatEndCount,
+        repeatOccurrence,
+        repeatSpawned,
         input.createdByUserId,
         input.sortOrder ?? 0,
         ts,
@@ -750,6 +878,29 @@ class MySqlStore implements DatabaseStore {
       sets.push('duration_unit = ?');
       params.push(input.durationUnit);
     }
+    if (input.repeatFrequency !== undefined) {
+      const existing = await this.getTodoById(todoId);
+      const rec = normalizeRecurrenceRule({
+        repeatFrequency: input.repeatFrequency,
+        repeatWeekdays: input.repeatWeekdays !== undefined ? input.repeatWeekdays : existing?.repeatWeekdays,
+        repeatMonthDays: input.repeatMonthDays !== undefined ? input.repeatMonthDays : existing?.repeatMonthDays,
+        repeatYearMonth: input.repeatYearMonth !== undefined ? input.repeatYearMonth : existing?.repeatYearMonth,
+        repeatYearDay: input.repeatYearDay !== undefined ? input.repeatYearDay : existing?.repeatYearDay,
+        repeatEndCount: input.repeatEndCount !== undefined ? input.repeatEndCount : existing?.repeatEndCount,
+      });
+      sets.push('repeat_frequency = ?');
+      params.push(rec.repeatFrequency);
+      sets.push('repeat_weekdays = ?');
+      params.push(rec.repeatWeekdays.length ? JSON.stringify(rec.repeatWeekdays) : null);
+      sets.push('repeat_month_days = ?');
+      params.push(rec.repeatMonthDays.length ? JSON.stringify(rec.repeatMonthDays) : null);
+      sets.push('repeat_year_month = ?');
+      params.push(rec.repeatYearMonth);
+      sets.push('repeat_year_day = ?');
+      params.push(rec.repeatYearDay);
+      sets.push('repeat_end_count = ?');
+      params.push(rec.repeatEndCount);
+    }
     if (input.sortOrder !== undefined) {
       sets.push('sort_order = ?');
       params.push(input.sortOrder);
@@ -765,16 +916,48 @@ class MySqlStore implements DatabaseStore {
     todoId: string,
     completed: boolean,
     actorId: string | null,
-    actorName: string | null
-  ): Promise<TodoItem | null> {
+    actorName: string | null,
+    nextTodoId?: string
+  ): Promise<{ todo: TodoItem | null; nextTodo: TodoItem | null }> {
+    const existing = await this.getTodoById(todoId);
+    if (!existing) return { todo: null, nextTodo: null };
+
     const ts = toMySqlDatetime(nowIso());
+    let nextTodo: TodoItem | null = null;
+
     if (completed) {
+      const spawn = shouldSpawnNextOccurrence(existing);
       await this.pool.query(
         `UPDATE todos
-         SET completed = 1, completed_by_user_id = ?, completed_by_name = ?, completed_at = ?, updated_at = ?
+         SET completed = 1, completed_by_user_id = ?, completed_by_name = ?, completed_at = ?, repeat_spawned = ?, updated_at = ?
          WHERE id = ?`,
-        [actorId, actorName, ts, ts, todoId]
+        [actorId, actorName, ts, spawn || existing.repeatSpawned ? 1 : 0, ts, todoId]
       );
+
+      if (spawn) {
+        const nextDate = computeNextRepeatDate(existing);
+        nextTodo = await this.createTodo({
+          id: nextTodoId,
+          listId: existing.listId,
+          parentId: existing.parentId,
+          title: existing.title,
+          notes: existing.notes,
+          startDate: nextDate,
+          startTime: existing.startTime,
+          durationValue: existing.durationValue,
+          durationUnit: existing.durationUnit,
+          repeatFrequency: existing.repeatFrequency,
+          repeatWeekdays: existing.repeatWeekdays,
+          repeatMonthDays: existing.repeatMonthDays,
+          repeatYearMonth: existing.repeatYearMonth,
+          repeatYearDay: existing.repeatYearDay,
+          repeatEndCount: existing.repeatEndCount,
+          repeatOccurrence: existing.repeatOccurrence + 1,
+          repeatSpawned: false,
+          createdByUserId: existing.createdByUserId || actorId || '',
+          sortOrder: existing.sortOrder,
+        });
+      }
     } else {
       await this.pool.query(
         `UPDATE todos
@@ -783,7 +966,9 @@ class MySqlStore implements DatabaseStore {
         [ts, todoId]
       );
     }
-    return this.getTodoById(todoId);
+
+    const updated = await this.getTodoById(todoId);
+    return { todo: updated, nextTodo };
   }
 
   async deleteTodoCascade(todoId: string): Promise<number> {
@@ -1159,15 +1344,32 @@ class LocalFileStore implements DatabaseStore {
     return true;
   }
 
+  private normalizeLocalTodo(t: TodoItem, creatorName: string | null): TodoItem {
+    const rawFreq = t.repeatFrequency;
+    const repeatFrequency: RepeatFrequency =
+      rawFreq === 'daily' || rawFreq === 'weekly' || rawFreq === 'monthly' || rawFreq === 'yearly'
+        ? rawFreq
+        : 'none';
+    return {
+      ...t,
+      repeatFrequency,
+      repeatWeekdays: normalizeWeekdays(t.repeatWeekdays),
+      repeatMonthDays: normalizeMonthDays(t.repeatMonthDays),
+      repeatYearMonth: t.repeatYearMonth ?? null,
+      repeatYearDay: t.repeatYearDay ?? null,
+      repeatEndCount: t.repeatEndCount ?? null,
+      repeatOccurrence: t.repeatOccurrence && t.repeatOccurrence >= 1 ? t.repeatOccurrence : 1,
+      repeatSpawned: Boolean(t.repeatSpawned),
+      createdByName: creatorName ?? t.createdByName,
+    };
+  }
+
   async listTodosByListIds(listIds: string[]): Promise<TodoItem[]> {
     const allowed = new Set(listIds);
     const userById = new Map(this.data.users.map((u) => [u.id, u]));
     return this.data.todos
       .filter((t) => allowed.has(t.listId))
-      .map((t) => ({
-        ...t,
-        createdByName: t.createdByUserId ? userById.get(t.createdByUserId)?.name || t.createdByName : t.createdByName,
-      }))
+      .map((t) => this.normalizeLocalTodo(t, t.createdByUserId ? userById.get(t.createdByUserId)?.name || null : null))
       .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
   }
 
@@ -1175,12 +1377,20 @@ class LocalFileStore implements DatabaseStore {
     const t = this.data.todos.find((x) => x.id === todoId);
     if (!t) return null;
     const creator = t.createdByUserId ? this.data.users.find((u) => u.id === t.createdByUserId) : null;
-    return { ...t, createdByName: creator?.name || t.createdByName };
+    return this.normalizeLocalTodo(t, creator?.name || null);
   }
 
   async createTodo(input: CreateTodoInput): Promise<TodoItem> {
     const creator = this.data.users.find((u) => u.id === input.createdByUserId);
     const ts = nowIso();
+    const rec = normalizeRecurrenceRule({
+      repeatFrequency: input.repeatFrequency,
+      repeatWeekdays: input.repeatWeekdays,
+      repeatMonthDays: input.repeatMonthDays,
+      repeatYearMonth: input.repeatYearMonth,
+      repeatYearDay: input.repeatYearDay,
+      repeatEndCount: input.repeatEndCount,
+    });
     const item: TodoItem = {
       id: input.id || crypto.randomUUID(),
       listId: input.listId,
@@ -1191,6 +1401,14 @@ class LocalFileStore implements DatabaseStore {
       startTime: input.startTime,
       durationValue: input.durationValue,
       durationUnit: input.durationUnit,
+      repeatFrequency: rec.repeatFrequency,
+      repeatWeekdays: rec.repeatWeekdays,
+      repeatMonthDays: rec.repeatMonthDays,
+      repeatYearMonth: rec.repeatYearMonth,
+      repeatYearDay: rec.repeatYearDay,
+      repeatEndCount: rec.repeatEndCount,
+      repeatOccurrence: input.repeatOccurrence && input.repeatOccurrence >= 1 ? input.repeatOccurrence : 1,
+      repeatSpawned: Boolean(input.repeatSpawned),
       completed: false,
       completedByUserId: null,
       completedByName: null,
@@ -1216,6 +1434,22 @@ class LocalFileStore implements DatabaseStore {
     if (input.startTime !== undefined) t.startTime = input.startTime;
     if (input.durationValue !== undefined) t.durationValue = input.durationValue;
     if (input.durationUnit !== undefined) t.durationUnit = input.durationUnit;
+    if (input.repeatFrequency !== undefined) {
+      const rec = normalizeRecurrenceRule({
+        repeatFrequency: input.repeatFrequency,
+        repeatWeekdays: input.repeatWeekdays !== undefined ? input.repeatWeekdays : t.repeatWeekdays,
+        repeatMonthDays: input.repeatMonthDays !== undefined ? input.repeatMonthDays : t.repeatMonthDays,
+        repeatYearMonth: input.repeatYearMonth !== undefined ? input.repeatYearMonth : t.repeatYearMonth,
+        repeatYearDay: input.repeatYearDay !== undefined ? input.repeatYearDay : t.repeatYearDay,
+        repeatEndCount: input.repeatEndCount !== undefined ? input.repeatEndCount : t.repeatEndCount,
+      });
+      t.repeatFrequency = rec.repeatFrequency;
+      t.repeatWeekdays = rec.repeatWeekdays;
+      t.repeatMonthDays = rec.repeatMonthDays;
+      t.repeatYearMonth = rec.repeatYearMonth;
+      t.repeatYearDay = rec.repeatYearDay;
+      t.repeatEndCount = rec.repeatEndCount;
+    }
     if (input.sortOrder !== undefined) t.sortOrder = input.sortOrder;
     t.updatedAt = nowIso();
     this.save();
@@ -1226,18 +1460,60 @@ class LocalFileStore implements DatabaseStore {
     todoId: string,
     completed: boolean,
     actorId: string | null,
-    actorName: string | null
-  ): Promise<TodoItem | null> {
+    actorName: string | null,
+    nextTodoId?: string
+  ): Promise<{ todo: TodoItem | null; nextTodo: TodoItem | null }> {
     const t = this.data.todos.find((x) => x.id === todoId);
-    if (!t) return null;
+    if (!t) return { todo: null, nextTodo: null };
+    const normalized = this.normalizeLocalTodo(t, null);
     const ts = nowIso();
-    t.completed = completed;
-    t.completedByUserId = completed ? actorId : null;
-    t.completedByName = completed ? actorName : null;
-    t.completedAt = completed ? ts : null;
-    t.updatedAt = ts;
-    this.save();
-    return this.getTodoById(todoId);
+    let nextTodo: TodoItem | null = null;
+
+    if (completed) {
+      const spawn = shouldSpawnNextOccurrence(normalized);
+      t.completed = true;
+      t.completedByUserId = actorId;
+      t.completedByName = actorName;
+      t.completedAt = ts;
+      t.repeatSpawned = spawn || normalized.repeatSpawned;
+      t.updatedAt = ts;
+
+      if (spawn) {
+        const nextDate = computeNextRepeatDate(normalized);
+        nextTodo = await this.createTodo({
+          id: nextTodoId,
+          listId: normalized.listId,
+          parentId: normalized.parentId,
+          title: normalized.title,
+          notes: normalized.notes,
+          startDate: nextDate,
+          startTime: normalized.startTime,
+          durationValue: normalized.durationValue,
+          durationUnit: normalized.durationUnit,
+          repeatFrequency: normalized.repeatFrequency,
+          repeatWeekdays: normalized.repeatWeekdays,
+          repeatMonthDays: normalized.repeatMonthDays,
+          repeatYearMonth: normalized.repeatYearMonth,
+          repeatYearDay: normalized.repeatYearDay,
+          repeatEndCount: normalized.repeatEndCount,
+          repeatOccurrence: normalized.repeatOccurrence + 1,
+          repeatSpawned: false,
+          createdByUserId: normalized.createdByUserId || actorId || '',
+          sortOrder: normalized.sortOrder,
+        });
+      } else {
+        this.save();
+      }
+    } else {
+      t.completed = false;
+      t.completedByUserId = null;
+      t.completedByName = null;
+      t.completedAt = null;
+      t.updatedAt = ts;
+      this.save();
+    }
+
+    return { todo: await this.getTodoById(todoId), nextTodo };
   }
 
   async deleteTodoCascade(todoId: string): Promise<number> {

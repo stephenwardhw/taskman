@@ -10,7 +10,16 @@ import type { DatabaseStore } from './server/db.ts';
 import { buildUserIcsFeed } from './server/ical.ts';
 import { getSmtpStatus, sendPasswordResetEmail, sendTestEmail } from './server/mailer.ts';
 import { evaluateVpnAccess, generateToken, hashPassword, hashToken, verifyPassword } from './server/security.ts';
-import type { DurationUnit, ShareMode, SharePermission, UserPublic, UserRole } from './src/types/taskman.ts';
+import type {
+  DurationUnit,
+  RepeatFrequency,
+  ShareMode,
+  SharePermission,
+  UserPublic,
+  UserRole,
+  WeekdayCode,
+} from './src/types/taskman.ts';
+import { normalizeRecurrenceRule } from './src/utils/recurrence.ts';
 
 interface AuthedRequest extends Request {
   authUser?: UserPublic;
@@ -668,6 +677,15 @@ async function startServer() {
       const clientId =
         typeof req.body?.id === 'string' && /^[0-9a-fA-F-]{36}$/.test(req.body.id) ? req.body.id : undefined;
 
+      const rec = normalizeRecurrenceRule({
+        repeatFrequency: req.body?.repeatFrequency,
+        repeatWeekdays: req.body?.repeatWeekdays,
+        repeatMonthDays: req.body?.repeatMonthDays,
+        repeatYearMonth: req.body?.repeatYearMonth,
+        repeatYearDay: req.body?.repeatYearDay,
+        repeatEndCount: req.body?.repeatEndCount,
+      });
+
       const todo = await store.createTodo({
         id: clientId,
         listId: list.id,
@@ -678,6 +696,12 @@ async function startServer() {
         startTime,
         durationValue,
         durationUnit,
+        repeatFrequency: rec.repeatFrequency,
+        repeatWeekdays: rec.repeatWeekdays,
+        repeatMonthDays: rec.repeatMonthDays,
+        repeatYearMonth: rec.repeatYearMonth,
+        repeatYearDay: rec.repeatYearDay,
+        repeatEndCount: rec.repeatEndCount,
         createdByUserId: req.authUser!.id,
       });
 
@@ -708,6 +732,12 @@ async function startServer() {
         startTime?: string | null;
         durationValue?: number | null;
         durationUnit?: DurationUnit;
+        repeatFrequency?: RepeatFrequency;
+        repeatWeekdays?: WeekdayCode[];
+        repeatMonthDays?: number[];
+        repeatYearMonth?: number | null;
+        repeatYearDay?: number | null;
+        repeatEndCount?: number | null;
       } = {};
 
       if (typeof req.body?.title === 'string') {
@@ -762,6 +792,29 @@ async function startServer() {
       if (req.body?.durationUnit === 'hours' || req.body?.durationUnit === 'days') {
         patch.durationUnit = req.body.durationUnit;
       }
+      if (
+        req.body?.repeatFrequency !== undefined ||
+        req.body?.repeatWeekdays !== undefined ||
+        req.body?.repeatMonthDays !== undefined ||
+        req.body?.repeatYearMonth !== undefined ||
+        req.body?.repeatYearDay !== undefined ||
+        req.body?.repeatEndCount !== undefined
+      ) {
+        const rec = normalizeRecurrenceRule({
+          repeatFrequency: req.body?.repeatFrequency !== undefined ? req.body.repeatFrequency : existing.repeatFrequency,
+          repeatWeekdays: req.body?.repeatWeekdays !== undefined ? req.body.repeatWeekdays : existing.repeatWeekdays,
+          repeatMonthDays: req.body?.repeatMonthDays !== undefined ? req.body.repeatMonthDays : existing.repeatMonthDays,
+          repeatYearMonth: req.body?.repeatYearMonth !== undefined ? req.body.repeatYearMonth : existing.repeatYearMonth,
+          repeatYearDay: req.body?.repeatYearDay !== undefined ? req.body.repeatYearDay : existing.repeatYearDay,
+          repeatEndCount: req.body?.repeatEndCount !== undefined ? req.body.repeatEndCount : existing.repeatEndCount,
+        });
+        patch.repeatFrequency = rec.repeatFrequency;
+        patch.repeatWeekdays = rec.repeatWeekdays;
+        patch.repeatMonthDays = rec.repeatMonthDays;
+        patch.repeatYearMonth = rec.repeatYearMonth;
+        patch.repeatYearDay = rec.repeatYearDay;
+        patch.repeatEndCount = rec.repeatEndCount;
+      }
 
       const updated = await store.updateTodo(existing.id, patch);
       res.json({ todo: updated });
@@ -784,13 +837,18 @@ async function startServer() {
       }
 
       const completed = Boolean(req.body?.completed);
-      const updated = await store.setTodoCompleted(
+      const nextTodoId =
+        typeof req.body?.nextTodoId === 'string' && /^[0-9a-fA-F-]{36}$/.test(req.body.nextTodoId)
+          ? req.body.nextTodoId
+          : undefined;
+      const result = await store.setTodoCompleted(
         existing.id,
         completed,
         completed ? req.authUser!.id : null,
-        completed ? req.authUser!.name : null
+        completed ? req.authUser!.name : null,
+        nextTodoId
       );
-      res.json({ todo: updated });
+      res.json({ todo: result.todo, nextTodo: result.nextTodo });
     } catch (err) {
       next(err);
     }
