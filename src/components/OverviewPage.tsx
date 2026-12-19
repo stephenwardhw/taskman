@@ -26,7 +26,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   onRequestDeleteTodo,
 }) => {
   const [includeCompleted, setIncludeCompleted] = useState(false);
-  const [dueOrOverdueOnly, setDueOrOverdueOnly] = useState(false);
+  const [dueOrOverdueOnly, setDueOrOverdueOnly] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
   const metrics = useMemo(() => {

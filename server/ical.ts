@@ -193,7 +193,7 @@ export function buildUserIcsFeed(
   ];
 
   for (const todo of todos) {
-    if (!todo.startDate) continue;
+    if (!todo.startDate || todo.completed) continue;
     const list = listById.get(todo.listId);
     const listTitle = list ? list.title : 'Tasks';
     const treeNode = treeNodeById.get(todo.id);
