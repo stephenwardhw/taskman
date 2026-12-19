@@ -8,6 +8,7 @@ import {
   Calendar,
   CheckCircle2,
   FolderKanban,
+  LayoutDashboard,
   ListTodo,
   LogOut,
   Plus,
@@ -24,6 +25,7 @@ import { AuthScreen } from './components/AuthScreen.tsx';
 import { CalendarModal } from './components/CalendarModal.tsx';
 import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog.tsx';
 import { ListModal } from './components/ListModal.tsx';
+import { OverviewPage } from './components/OverviewPage.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { TaskModal } from './components/TaskModal.tsx';
 import type { TaskSavePayload } from './components/TaskModal.tsx';
@@ -47,10 +49,11 @@ import {
 } from './utils/offlineSync.ts';
 import type { OfflineOperation } from './utils/offlineSync.ts';
 import { computeNextRepeatDate, shouldSpawnNextOccurrence } from './utils/recurrence.ts';
-import { buildTodoTree, formatDurationHours } from './utils/taskTree.ts';
+import { buildTodoTree, filterTodoTree, formatDurationHours } from './utils/taskTree.ts';
+import type { TaskFilterStatus } from './utils/taskTree.ts';
 
-type ViewSection = 'tasks' | 'lists' | 'admin' | 'account';
-type TaskFilter = 'all' | 'active' | 'completed';
+type ViewSection = 'overview' | 'tasks' | 'lists' | 'admin' | 'account';
+type TaskFilter = TaskFilterStatus;
 
 interface DirectoryUser {
   id: string;
@@ -80,29 +83,6 @@ function collectDescendantSet(todos: TodoItem[], rootId: string): Set<string> {
   return out;
 }
 
-function filterTree(nodes: TodoTreeNode[], query: string, filter: TaskFilter): TodoTreeNode[] {
-  const q = query.trim().toLowerCase();
-  const matchesSelf = (node: TodoTreeNode) => {
-    const matchesText =
-      !q ||
-      node.title.toLowerCase().includes(q) ||
-      node.notes.toLowerCase().includes(q) ||
-      (node.completedByName || '').toLowerCase().includes(q);
-    const matchesStatus =
-      filter === 'all' || (filter === 'active' ? !node.completed : node.completed);
-    return matchesText && matchesStatus;
-  };
-
-  const out: TodoTreeNode[] = [];
-  for (const node of nodes) {
-    const filteredChildren = filterTree(node.children, query, filter);
-    if (matchesSelf(node) || filteredChildren.length > 0) {
-      out.push({ ...node, children: filteredChildren });
-    }
-  }
-  return out;
-}
-
 export default function App() {
   const isOnline = useOnlineStatus();
   const initialResetToken = useMemo(() => {
@@ -127,12 +107,13 @@ export default function App() {
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
-  const [viewSection, setViewSection] = useState<ViewSection>('tasks');
+  const [viewSection, setViewSection] = useState<ViewSection>('overview');
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Modals
   const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [taskModalListId, setTaskModalListId] = useState<string | null>(null);
   const [editingTodo, setEditingTodo] = useState<TodoItem | null>(null);
   const [defaultParentId, setDefaultParentId] = useState<string | null>(null);
 
@@ -296,7 +277,7 @@ export default function App() {
     setSessionAuthenticated(true);
     setCurrentUser(user);
     setOfflineModeActive(false);
-    setViewSection('tasks');
+    setViewSection('overview');
   };
 
   const handleContinueOffline = () => {
@@ -343,7 +324,13 @@ export default function App() {
   );
 
   const fullTree = useMemo(() => buildTodoTree(activeListTodos), [activeListTodos]);
-  const visibleTree = useMemo(() => filterTree(fullTree, searchQuery, filter), [fullTree, searchQuery, filter]);
+  const visibleTree = useMemo(() => filterTodoTree(fullTree, searchQuery, filter), [fullTree, searchQuery, filter]);
+
+  const modalListId = editingTodo?.listId || taskModalListId || activeList?.id || null;
+  const modalTreeNodes = useMemo(
+    () => (modalListId ? buildTodoTree(todos.filter((t) => t.listId === modalListId)) : []),
+    [modalListId, todos]
+  );
 
   const listSummary = useMemo(() => {
     let totalHours = 0;
@@ -364,10 +351,12 @@ export default function App() {
   }, [fullTree, activeListTodos]);
 
   const scheduledCount = useMemo(() => todos.filter((t) => Boolean(t.startDate)).length, [todos]);
+  const totalActiveCount = useMemo(() => todos.filter((t) => !t.completed).length, [todos]);
 
   // Mutation handlers (online + offline queue)
   const handleSaveTask = async (payload: TaskSavePayload) => {
-    if (!activeList || !currentUser) return;
+    const targetListId = editingTodo?.listId || taskModalListId || activeList?.id;
+    if (!targetListId || !currentUser) return;
 
     if (editingTodo) {
       if (isOnline && sessionAuthenticated) {
@@ -398,7 +387,7 @@ export default function App() {
 
     const newId = crypto.randomUUID();
     if (isOnline && sessionAuthenticated) {
-      const res = await apiFetch(`/api/lists/${activeList.id}/todos`, {
+      const res = await apiFetch(`/api/lists/${targetListId}/todos`, {
         method: 'POST',
         body: JSON.stringify({ id: newId, ...payload }),
       });
@@ -409,7 +398,7 @@ export default function App() {
       const now = new Date().toISOString();
       const optimistic: TodoItem = {
         id: newId,
-        listId: activeList.id,
+        listId: targetListId,
         parentId: payload.parentId,
         title: payload.title,
         notes: payload.notes,
@@ -442,14 +431,16 @@ export default function App() {
           id: crypto.randomUUID(),
           createdAt: now,
           type: 'create_todo',
-          payload: { id: newId, listId: activeList.id, ...payload },
+          payload: { id: newId, listId: targetListId, ...payload },
         },
       ]);
     }
   };
 
   const handleToggleComplete = async (node: TodoTreeNode) => {
-    if (!currentUser || !canEditActiveList) return;
+    const targetList = lists.find((l) => l.id === node.listId);
+    const canEditTarget = targetList ? targetList.myPermission === 'owner' || targetList.myPermission === 'editor' : false;
+    if (!currentUser || !canEditTarget) return;
     const nextCompleted = !node.completed;
     const now = new Date().toISOString();
     const shouldSpawn = nextCompleted && shouldSpawnNextOccurrence(node);
@@ -792,6 +783,24 @@ export default function App() {
 
         <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
           <div>
+            <button
+              type="button"
+              onClick={() => setViewSection('overview')}
+              className={`w-full min-h-[42px] flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm transition-colors ${
+                viewSection === 'overview'
+                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                  : 'text-slate-700 hover:bg-slate-100 font-medium'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <LayoutDashboard className="h-4 w-4 shrink-0" />
+                <span className="truncate">Overview</span>
+              </span>
+              <span className="font-mono text-xs text-slate-400 tabular-nums shrink-0">{totalActiveCount}</span>
+            </button>
+          </div>
+
+          <div>
             <div className="flex items-center justify-between px-2 mb-2">
               <span className="text-xs font-semibold text-slate-500">My Lists</span>
               <button
@@ -919,12 +928,13 @@ export default function App() {
         <TaskmanLogo size={28} />
         <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton compact />
-          {viewSection === 'tasks' && activeList && canEditActiveList && (
+          {activeList && canEditActiveList && (viewSection === 'tasks' || viewSection === 'overview') && (
             <button
               type="button"
               onClick={() => {
                 setEditingTodo(null);
                 setDefaultParentId(null);
+                setTaskModalListId(activeList.id);
                 setTaskModalOpen(true);
               }}
               aria-label="New task"
@@ -943,16 +953,33 @@ export default function App() {
         <header className="hidden lg:flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-8 py-4">
           <div className="min-w-0">
             <h1 className="text-xl font-bold text-slate-900 truncate">
-              {viewSection === 'admin'
-                ? 'Administration'
-                : activeList
-                  ? activeList.title
-                  : 'Workspace'}
+              {viewSection === 'overview'
+                ? 'Active Tasks Overview'
+                : viewSection === 'admin'
+                  ? 'Administration'
+                  : activeList
+                    ? activeList.title
+                    : 'Workspace'}
             </h1>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             <PWAInstallButton />
+            {viewSection === 'overview' && activeList && canEditActiveList && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingTodo(null);
+                  setDefaultParentId(null);
+                  setTaskModalListId(activeList.id);
+                  setTaskModalOpen(true);
+                }}
+                className="min-h-[40px] inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap"
+              >
+                <Plus className="h-4 w-4" />
+                <span>New Task</span>
+              </button>
+            )}
             {viewSection === 'tasks' && activeList && (
               <>
                 {activeList.myPermission === 'owner' && (
@@ -974,6 +1001,7 @@ export default function App() {
                     onClick={() => {
                       setEditingTodo(null);
                       setDefaultParentId(null);
+                      setTaskModalListId(activeList.id);
                       setTaskModalOpen(true);
                     }}
                     className="min-h-[40px] inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap"
@@ -1026,7 +1054,34 @@ export default function App() {
         )}
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
-          {viewSection === 'admin' && currentUser.role === 'admin' ? (
+          {viewSection === 'overview' ? (
+            <OverviewPage
+              lists={lists}
+              todos={todos}
+              onOpenList={(listId) => {
+                setSelectedListId(listId);
+                setViewSection('tasks');
+              }}
+              onCreateList={() => {
+                setEditingList(null);
+                setListModalOpen(true);
+              }}
+              onToggleComplete={handleToggleComplete}
+              onAddSubTodo={(parent) => {
+                setEditingTodo(null);
+                setDefaultParentId(parent.id);
+                setTaskModalListId(parent.listId);
+                setTaskModalOpen(true);
+              }}
+              onEditTodo={(item) => {
+                setEditingTodo(item);
+                setDefaultParentId(item.parentId);
+                setTaskModalListId(item.listId);
+                setTaskModalOpen(true);
+              }}
+              onRequestDeleteTodo={(item) => setDeleteTodoTarget(item)}
+            />
+          ) : viewSection === 'admin' && currentUser.role === 'admin' ? (
             <AdminConsole currentUser={currentUser} apiFetch={apiFetch} isOnline={isOnline} />
           ) : viewSection === 'lists' ? (
             <div className="space-y-4">
@@ -1247,6 +1302,7 @@ export default function App() {
                       onClick={() => {
                         setEditingTodo(null);
                         setDefaultParentId(null);
+                        setTaskModalListId(activeList.id);
                         setTaskModalOpen(true);
                       }}
                       className="mt-4 min-h-[42px] inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700"
@@ -1268,11 +1324,13 @@ export default function App() {
                       onAddSubTodo={(parent) => {
                         setEditingTodo(null);
                         setDefaultParentId(parent.id);
+                        setTaskModalListId(parent.listId);
                         setTaskModalOpen(true);
                       }}
                       onEdit={(item) => {
                         setEditingTodo(item);
                         setDefaultParentId(item.parentId);
+                        setTaskModalListId(item.listId);
                         setTaskModalOpen(true);
                       }}
                       onRequestDelete={(item) => setDeleteTodoTarget(item)}
@@ -1290,7 +1348,18 @@ export default function App() {
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-4 h-16 items-center">
+        <div className="grid grid-cols-5 h-16 items-center">
+          <button
+            type="button"
+            onClick={() => setViewSection('overview')}
+            className={`flex flex-col items-center justify-center min-h-[44px] ${
+              viewSection === 'overview' ? 'text-blue-600' : 'text-slate-500'
+            }`}
+          >
+            <LayoutDashboard className="h-5 w-5" />
+            <span className="mt-1 text-[10px] font-semibold">Overview</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setViewSection('tasks')}
@@ -1340,7 +1409,7 @@ export default function App() {
         open={taskModalOpen}
         editingTodo={editingTodo}
         defaultParentId={defaultParentId}
-        treeNodes={fullTree}
+        treeNodes={modalTreeNodes}
         onClose={() => setTaskModalOpen(false)}
         onSave={handleSaveTask}
       />

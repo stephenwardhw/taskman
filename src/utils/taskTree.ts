@@ -96,6 +96,35 @@ export function buildTodoTree(todos: TodoItem[]): TodoTreeNode[] {
   return roots;
 }
 
+export type TaskFilterStatus = 'all' | 'active' | 'completed';
+
+export function filterTodoTree(
+  nodes: TodoTreeNode[],
+  query: string,
+  status: TaskFilterStatus
+): TodoTreeNode[] {
+  const q = query.trim().toLowerCase();
+  const matchesSelf = (node: TodoTreeNode) => {
+    const matchesText =
+      !q ||
+      node.title.toLowerCase().includes(q) ||
+      node.notes.toLowerCase().includes(q) ||
+      (node.completedByName || '').toLowerCase().includes(q);
+    const matchesStatus =
+      status === 'all' || (status === 'active' ? !node.completed : node.completed);
+    return matchesText && matchesStatus;
+  };
+
+  const out: TodoTreeNode[] = [];
+  for (const node of nodes) {
+    const filteredChildren = filterTodoTree(node.children, query, status);
+    if (matchesSelf(node) || filteredChildren.length > 0) {
+      out.push({ ...node, children: filteredChildren });
+    }
+  }
+  return out;
+}
+
 export function flattenTodoTreeOptions(
   nodes: TodoTreeNode[],
   excludeId?: string,
