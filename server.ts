@@ -1,0 +1,872 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import { createServer as createViteServer } from 'vite';
+import { collectDescendantIds, createDatabaseStore, seedStarterWorkspace } from './server/db.ts';
+import type { DatabaseStore } from './server/db.ts';
+import { buildUserIcsFeed } from './server/ical.ts';
+import { getSmtpStatus, sendPasswordResetEmail, sendTestEmail } from './server/mailer.ts';
+import { evaluateVpnAccess, generateToken, hashPassword, hashToken, verifyPassword } from './server/security.ts';
+import type { DurationUnit, ShareMode, SharePermission, UserPublic, UserRole } from './src/types/taskman.ts';
+
+interface AuthedRequest extends Request {
+  authUser?: UserPublic;
+  authTokenHash?: string;
+}
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    return typeof pkg.version === 'string' ? pkg.version : '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function resolveAppBaseUrl(req: Request): string {
+  const configured = (process.env.APP_URL || '').trim();
+  if (configured && configured !== 'MY_APP_URL') {
+    return configured.replace(/\/+$/, '');
+  }
+  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
+  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
+  return `${proto}://${host}`;
+}
+
+async function startServer() {
+  const store: DatabaseStore = await createDatabaseStore();
+  const app = express();
+  const port = Number(process.env.PORT) || 3000;
+  const appVersion = readPackageVersion();
+
+  if (process.env.TRUST_PROXY !== 'false') {
+    app.set('trust proxy', true);
+  }
+
+  app.use(express.json({ limit: '1mb' }));
+
+  const extractBearer = (req: Request): string | null => {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) return null;
+    const tok = header.slice(7).trim();
+    return tok || null;
+  };
+
+  const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const token = extractBearer(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const tokenHash = hashToken(token);
+      const user = await store.getSessionUser(tokenHash);
+      if (!user) {
+        res.status(401).json({ error: 'Session expired or invalid.' });
+        return;
+      }
+      req.authUser = user;
+      req.authTokenHash = tokenHash;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  const requireAdminVpn = (req: Request, res: Response, next: NextFunction) => {
+    const vpn = evaluateVpnAccess(req);
+    if (!vpn.allowed) {
+      res.status(403).json({
+        error: 'Administration pages are restricted to VPN / private network connections.',
+        code: 'VPN_REQUIRED',
+        vpn,
+      });
+      return;
+    }
+    next();
+  };
+
+  const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.authUser || req.authUser.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  };
+
+  // Health & Status
+  app.get('/api/health', (req, res) => {
+    const smtp = getSmtpStatus();
+    res.json({
+      version: appVersion,
+      dbMode: store.mode,
+      mysqlConfigured: store.mysqlConfigured,
+      smtpConfigured: smtp.configured,
+      vpn: evaluateVpnAccess(req),
+    });
+  });
+
+  app.get('/api/auth/status', async (req, res, next) => {
+    try {
+      const count = await store.countUsers();
+      res.json({
+        needsBootstrap: count === 0,
+        vpn: evaluateVpnAccess(req),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // One-time First-Run Admin Bootstrap
+  app.post('/api/auth/bootstrap-admin', async (req, res, next) => {
+    try {
+      const count = await store.countUsers();
+      if (count > 0) {
+        res.status(403).json({ error: 'Initial administrator account has already been configured.' });
+        return;
+      }
+
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!email || !email.includes('@') || !name || password.length < 8) {
+        res.status(400).json({ error: 'Provide a valid email, full name, and a password of at least 8 characters.' });
+        return;
+      }
+
+      const adminUser = await store.createUser({
+        email,
+        name,
+        passwordHash: hashPassword(password),
+        role: 'admin',
+      });
+
+      await seedStarterWorkspace(store, adminUser);
+
+      const rawToken = generateToken(32);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      await store.createSession(
+        adminUser.id,
+        hashToken(rawToken),
+        expiresAt,
+        req.ip || '',
+        req.headers['user-agent'] || ''
+      );
+
+      res.status(201).json({ token: rawToken, user: adminUser });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/register', async (req, res, next) => {
+    try {
+      const count = await store.countUsers();
+      if (count === 0) {
+        res.status(400).json({ error: 'Initial administrator setup must be completed first.' });
+        return;
+      }
+
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!email || !email.includes('@') || !name || password.length < 8) {
+        res.status(400).json({ error: 'Valid email, full name, and password (8+ chars) are required.' });
+        return;
+      }
+
+      const existing = await store.getUserByEmail(email);
+      if (existing) {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+
+      const user = await store.createUser({
+        email,
+        name,
+        passwordHash: hashPassword(password),
+        role: 'user',
+      });
+
+      const rawToken = generateToken(32);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      await store.createSession(
+        user.id,
+        hashToken(rawToken),
+        expiresAt,
+        req.ip || '',
+        req.headers['user-agent'] || ''
+      );
+
+      res.status(201).json({ token: rawToken, user });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res, next) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+
+      const userRecord = await store.getUserByEmail(email);
+      if (!userRecord || !verifyPassword(password, userRecord.passwordHash)) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+      if (!userRecord.isActive) {
+        res.status(403).json({ error: 'This account has been deactivated by an administrator.' });
+        return;
+      }
+
+      const updated = await store.updateUser(userRecord.id, { lastLoginAt: new Date().toISOString() });
+      const rawToken = generateToken(32);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      await store.createSession(
+        userRecord.id,
+        hashToken(rawToken),
+        expiresAt,
+        req.ip || '',
+        req.headers['user-agent'] || ''
+      );
+
+      res.json({ token: rawToken, user: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      if (req.authTokenHash) {
+        await store.deleteSession(req.authTokenHash);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  app.post('/api/auth/forgot-password', async (req, res, next) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+
+      const user = await store.getUserByEmail(email);
+      if (user && user.isActive) {
+        const rawResetToken = generateToken(32);
+        const expiresAt = new Date(Date.now() + 3600 * 1000).toISOString();
+        await store.createPasswordResetToken(user.id, hashToken(rawResetToken), expiresAt);
+        const resetUrl = `${resolveAppBaseUrl(req)}/?resetToken=${encodeURIComponent(rawResetToken)}`;
+        await sendPasswordResetEmail(user.email, user.name, resetUrl);
+      }
+
+      res.json({
+        message: 'If an active account matches that email address, password recovery instructions have been sent.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/reset-password', async (req, res, next) => {
+    try {
+      const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!token || password.length < 8) {
+        res.status(400).json({ error: 'Valid reset token and a new password (8+ chars) are required.' });
+        return;
+      }
+
+      const userId = await store.consumePasswordResetToken(hashToken(token));
+      if (!userId) {
+        res.status(400).json({ error: 'This password reset link is invalid or has expired.' });
+        return;
+      }
+
+      await store.updateUser(userId, { passwordHash: hashPassword(password) });
+      await store.deleteUserSessions(userId);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/rotate-ical-token', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const updated = await store.updateUser(req.authUser!.id, { icalToken: generateToken(24) });
+      res.json({ user: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // User Directory for List Sharing
+  app.get('/api/users/directory', requireAuth, async (_req, res, next) => {
+    try {
+      const directory = await store.listActiveUserDirectory();
+      res.json({ users: directory });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Task Lists
+  app.get('/api/lists', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const lists = await store.listAccessibleLists(req.authUser!.id);
+      res.json({ lists });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/lists', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+      const color = typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.color) ? req.body.color : '#2563EB';
+      const shareMode: ShareMode =
+        req.body?.shareMode === 'shared_users' || req.body?.shareMode === 'all_users' ? req.body.shareMode : 'private';
+      const allUsersPermission: SharePermission = req.body?.allUsersPermission === 'editor' ? 'editor' : 'viewer';
+
+      if (!title) {
+        res.status(400).json({ error: 'List title is required.' });
+        return;
+      }
+
+      const list = await store.createList({
+        ownerId: req.authUser!.id,
+        title: title.slice(0, 180),
+        description: description.slice(0, 2000),
+        color,
+        shareMode,
+        allUsersPermission,
+      });
+
+      if (Array.isArray(req.body?.shares) && shareMode === 'shared_users') {
+        const sanitizedShares = req.body.shares
+          .filter((s: unknown): s is { userId: string; permission: SharePermission } => {
+            if (!s || typeof s !== 'object') return false;
+            const obj = s as Record<string, unknown>;
+            return typeof obj.userId === 'string' && obj.userId !== req.authUser!.id;
+          })
+          .map((s: { userId: string; permission: unknown }) => ({
+            userId: s.userId,
+            permission: (s.permission === 'editor' ? 'editor' : 'viewer') as SharePermission,
+          }));
+        list.shares = await store.replaceListShares(list.id, sanitizedShares);
+      }
+
+      res.status(201).json({ list });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/lists/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list) {
+        res.status(404).json({ error: 'Task list not found.' });
+        return;
+      }
+      if (list.myPermission !== 'owner') {
+        res.status(403).json({ error: 'Only the list owner can modify list settings or sharing.' });
+        return;
+      }
+
+      const patch: {
+        title?: string;
+        description?: string;
+        color?: string;
+        shareMode?: ShareMode;
+        allUsersPermission?: SharePermission;
+      } = {};
+
+      if (typeof req.body?.title === 'string') {
+        if (!req.body.title.trim()) {
+          res.status(400).json({ error: 'List title cannot be empty.' });
+          return;
+        }
+        patch.title = req.body.title.trim().slice(0, 180);
+      }
+      if (typeof req.body?.description === 'string') {
+        patch.description = req.body.description.trim().slice(0, 2000);
+      }
+      if (typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.color)) {
+        patch.color = req.body.color;
+      }
+      if (req.body?.shareMode === 'private' || req.body?.shareMode === 'shared_users' || req.body?.shareMode === 'all_users') {
+        patch.shareMode = req.body.shareMode;
+      }
+      if (req.body?.allUsersPermission === 'viewer' || req.body?.allUsersPermission === 'editor') {
+        patch.allUsersPermission = req.body.allUsersPermission;
+      }
+
+      const updated = await store.updateList(list.id, patch);
+      res.json({ list: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/lists/:id/shares', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list) {
+        res.status(404).json({ error: 'Task list not found.' });
+        return;
+      }
+      if (list.myPermission !== 'owner') {
+        res.status(403).json({ error: 'Only the list owner can manage collaborators.' });
+        return;
+      }
+      const rawShares = Array.isArray(req.body?.shares) ? req.body.shares : [];
+      const shareMap = new Map<string, SharePermission>();
+      for (const s of rawShares) {
+        if (!s || typeof s !== 'object') continue;
+        const obj = s as Record<string, unknown>;
+        if (typeof obj.userId === 'string' && obj.userId !== req.authUser!.id) {
+          shareMap.set(obj.userId, obj.permission === 'editor' ? 'editor' : 'viewer');
+        }
+      }
+      const sanitized = Array.from(shareMap.entries()).map(([userId, permission]) => ({ userId, permission }));
+
+      const shares = await store.replaceListShares(list.id, sanitized);
+      res.json({ shares });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/lists/:id/shares/:userId', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list || list.myPermission !== 'owner') {
+        res.status(403).json({ error: 'Only the list owner can remove collaborators.' });
+        return;
+      }
+      await store.removeListShare(list.id, req.params.userId);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/lists/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list) {
+        res.status(404).json({ error: 'Task list not found.' });
+        return;
+      }
+      if (list.myPermission !== 'owner') {
+        res.status(403).json({ error: 'Only the list owner can delete this task list.' });
+        return;
+      }
+      await store.deleteList(list.id);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Todos
+  app.get('/api/todos', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const lists = await store.listAccessibleLists(req.authUser!.id);
+      const todos = await store.listTodosByListIds(lists.map((l) => l.id));
+      res.json({ todos });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/lists/:id/todos', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list) {
+        res.status(404).json({ error: 'Task list not found.' });
+        return;
+      }
+      const todos = await store.listTodosByListIds([list.id]);
+      res.json({ todos });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/lists/:id/todos', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list) {
+        res.status(404).json({ error: 'Task list not found.' });
+        return;
+      }
+      if (list.myPermission === 'viewer') {
+        res.status(403).json({ error: 'You have view-only access to this shared list.' });
+        return;
+      }
+
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      if (!title) {
+        res.status(400).json({ error: 'Todo title is required.' });
+        return;
+      }
+
+      const parentId = typeof req.body?.parentId === 'string' && req.body.parentId.trim() ? req.body.parentId.trim() : null;
+      if (parentId) {
+        const parent = await store.getTodoById(parentId);
+        if (!parent || parent.listId !== list.id) {
+          res.status(400).json({ error: 'Parent todo must exist in the same task list.' });
+          return;
+        }
+      }
+
+      const startDate =
+        typeof req.body?.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.startDate)
+          ? req.body.startDate
+          : null;
+      const startTime =
+        typeof req.body?.startTime === 'string' && /^\d{2}:\d{2}$/.test(req.body.startTime)
+          ? req.body.startTime
+          : null;
+      const rawDur = req.body?.durationValue;
+      const durationValue =
+        rawDur !== null && rawDur !== undefined && rawDur !== '' && Number.isFinite(Number(rawDur)) && Number(rawDur) > 0
+          ? Number(rawDur)
+          : null;
+      const durationUnit: DurationUnit = req.body?.durationUnit === 'days' ? 'days' : 'hours';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 4000) : '';
+      const clientId =
+        typeof req.body?.id === 'string' && /^[0-9a-fA-F-]{36}$/.test(req.body.id) ? req.body.id : undefined;
+
+      const todo = await store.createTodo({
+        id: clientId,
+        listId: list.id,
+        parentId,
+        title: title.slice(0, 255),
+        notes,
+        startDate,
+        startTime,
+        durationValue,
+        durationUnit,
+        createdByUserId: req.authUser!.id,
+      });
+
+      res.status(201).json({ todo });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/todos/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const existing = await store.getTodoById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      const list = await store.getListForUser(existing.listId, req.authUser!.id);
+      if (!list || list.myPermission === 'viewer') {
+        res.status(403).json({ error: 'You do not have permission to edit this todo.' });
+        return;
+      }
+
+      const patch: {
+        parentId?: string | null;
+        title?: string;
+        notes?: string;
+        startDate?: string | null;
+        startTime?: string | null;
+        durationValue?: number | null;
+        durationUnit?: DurationUnit;
+      } = {};
+
+      if (typeof req.body?.title === 'string') {
+        if (!req.body.title.trim()) {
+          res.status(400).json({ error: 'Todo title cannot be empty.' });
+          return;
+        }
+        patch.title = req.body.title.trim().slice(0, 255);
+      }
+      if (typeof req.body?.notes === 'string') {
+        patch.notes = req.body.notes.slice(0, 4000);
+      }
+      if (req.body?.parentId !== undefined) {
+        const nextParentId =
+          typeof req.body.parentId === 'string' && req.body.parentId.trim() ? req.body.parentId.trim() : null;
+        if (nextParentId) {
+          if (nextParentId === existing.id) {
+            res.status(400).json({ error: 'A todo cannot be its own parent.' });
+            return;
+          }
+          const parentTodo = await store.getTodoById(nextParentId);
+          if (!parentTodo || parentTodo.listId !== existing.listId) {
+            res.status(400).json({ error: 'Parent todo must belong to the same list.' });
+            return;
+          }
+          const listTodos = await store.listTodosByListIds([existing.listId]);
+          const descendants = collectDescendantIds(listTodos, existing.id);
+          if (descendants.has(nextParentId)) {
+            res.status(400).json({ error: 'Cannot move a todo under one of its own sub-todos.' });
+            return;
+          }
+        }
+        patch.parentId = nextParentId;
+      }
+      if (req.body?.startDate !== undefined) {
+        patch.startDate =
+          typeof req.body.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.startDate)
+            ? req.body.startDate
+            : null;
+      }
+      if (req.body?.startTime !== undefined) {
+        patch.startTime =
+          typeof req.body.startTime === 'string' && /^\d{2}:\d{2}$/.test(req.body.startTime)
+            ? req.body.startTime
+            : null;
+      }
+      if (req.body?.durationValue !== undefined) {
+        const val = req.body.durationValue;
+        patch.durationValue =
+          val !== null && val !== '' && Number.isFinite(Number(val)) && Number(val) > 0 ? Number(val) : null;
+      }
+      if (req.body?.durationUnit === 'hours' || req.body?.durationUnit === 'days') {
+        patch.durationUnit = req.body.durationUnit;
+      }
+
+      const updated = await store.updateTodo(existing.id, patch);
+      res.json({ todo: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/todos/:id/complete', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const existing = await store.getTodoById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      const list = await store.getListForUser(existing.listId, req.authUser!.id);
+      if (!list || list.myPermission === 'viewer') {
+        res.status(403).json({ error: 'You do not have permission to update this todo.' });
+        return;
+      }
+
+      const completed = Boolean(req.body?.completed);
+      const updated = await store.setTodoCompleted(
+        existing.id,
+        completed,
+        completed ? req.authUser!.id : null,
+        completed ? req.authUser!.name : null
+      );
+      res.json({ todo: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/todos/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const existing = await store.getTodoById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      const list = await store.getListForUser(existing.listId, req.authUser!.id);
+      if (!list || list.myPermission === 'viewer') {
+        res.status(403).json({ error: 'You do not have permission to delete this todo.' });
+        return;
+      }
+      const deletedCount = await store.deleteTodoCascade(existing.id);
+      res.json({ ok: true, deletedCount });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Personal iCal Subscription Feed
+  app.get('/api/ical/:token/tasks.ics', async (req, res, next) => {
+    try {
+      const user = await store.getUserByIcalToken(req.params.token);
+      if (!user) {
+        res.status(404).send('Invalid or expired calendar feed token.');
+        return;
+      }
+      const lists = await store.listAccessibleLists(user.id);
+      const todos = await store.listTodosByListIds(lists.map((l) => l.id));
+      const ics = buildUserIcsFeed(user, lists, todos);
+
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', 'inline; filename="taskman.ics"');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.send(ics);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // VPN-Protected Administration Routes
+  app.get('/api/admin/overview', requireAdminVpn, requireAuth, requireAdmin, async (req, res, next) => {
+    try {
+      const users = await store.listUsers();
+      const stats = await store.getStats();
+      const smtp = getSmtpStatus();
+      res.json({
+        version: appVersion,
+        dbMode: store.mode,
+        mysqlConfigured: store.mysqlConfigured,
+        smtp,
+        vpn: evaluateVpnAccess(req),
+        stats,
+        users,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/users', requireAdminVpn, requireAuth, requireAdmin, async (req, res, next) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const role: UserRole = req.body?.role === 'admin' ? 'admin' : 'user';
+
+      if (!email || !email.includes('@') || !name || password.length < 8) {
+        res.status(400).json({ error: 'Valid email, name, and password (8+ chars) are required.' });
+        return;
+      }
+      const existing = await store.getUserByEmail(email);
+      if (existing) {
+        res.status(409).json({ error: 'Email is already registered.' });
+        return;
+      }
+
+      const user = await store.createUser({
+        email,
+        name,
+        passwordHash: hashPassword(password),
+        role,
+      });
+      res.status(201).json({ user });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/admin/users/:id', requireAdminVpn, requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+    try {
+      const target = await store.getUserById(req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+
+      const allUsers = await store.listUsers();
+      const activeAdmins = allUsers.filter((u) => u.role === 'admin' && u.isActive);
+      const nextRole: UserRole | undefined =
+        req.body?.role === 'admin' || req.body?.role === 'user' ? req.body.role : undefined;
+      const nextActive: boolean | undefined = typeof req.body?.isActive === 'boolean' ? req.body.isActive : undefined;
+
+      if (
+        target.role === 'admin' &&
+        target.isActive &&
+        activeAdmins.length <= 1 &&
+        ((nextRole && nextRole !== 'admin') || nextActive === false)
+      ) {
+        res.status(400).json({ error: 'At least one active administrator account must remain.' });
+        return;
+      }
+
+      const updated = await store.updateUser(target.id, {
+        role: nextRole,
+        isActive: nextActive,
+        name: typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim() : undefined,
+      });
+      if (nextActive === false) {
+        await store.deleteUserSessions(target.id);
+      }
+      res.json({ user: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/admin/users/:id', requireAdminVpn, requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+    try {
+      if (req.params.id === req.authUser!.id) {
+        res.status(400).json({ error: 'You cannot delete your own administrator account.' });
+        return;
+      }
+      const deleted = await store.deleteUser(req.params.id);
+      if (!deleted) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/test-email', requireAdminVpn, requireAuth, requireAdmin, async (req: AuthedRequest, res, next) => {
+    try {
+      const to = typeof req.body?.to === 'string' && req.body.to.includes('@') ? req.body.to.trim() : req.authUser!.email;
+      await sendTestEmail(to);
+      res.json({ ok: true, to });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send test email.' });
+    }
+  });
+
+  // Error handler for API routes
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[taskman][api]', err);
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error.' });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`[taskman] v${appVersion} listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[taskman] Fatal startup error:', err);
+  process.exit(1);
+});

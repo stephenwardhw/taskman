@@ -1,0 +1,6 @@
+{
+  "name": "taskman",
+  "description": "Installable offline-capable multi-user hierarchical task manager with MySQL persistence, VPN-secured admin controls, and iCal calendar feeds.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

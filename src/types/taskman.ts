@@ -1,0 +1,86 @@
+export type UserRole = 'user' | 'admin';
+export type ShareMode = 'private' | 'shared_users' | 'all_users';
+export type SharePermission = 'viewer' | 'editor';
+export type DurationUnit = 'hours' | 'days';
+
+export interface UserPublic {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  isActive: boolean;
+  icalToken: string;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+export interface TaskListShare {
+  id: string;
+  listId: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  permission: SharePermission;
+}
+
+export interface TaskList {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  title: string;
+  description: string;
+  color: string;
+  shareMode: ShareMode;
+  allUsersPermission: SharePermission;
+  createdAt: string;
+  updatedAt: string;
+  myPermission: 'owner' | SharePermission;
+  shares?: TaskListShare[];
+}
+
+export interface TodoItem {
+  id: string;
+  listId: string;
+  parentId: string | null;
+  title: string;
+  notes: string;
+  startDate: string | null;
+  startTime: string | null;
+  durationValue: number | null;
+  durationUnit: DurationUnit;
+  completed: boolean;
+  completedByUserId: string | null;
+  completedByName: string | null;
+  completedAt: string | null;
+  createdByUserId: string | null;
+  createdByName: string | null;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TodoTreeNode extends TodoItem {
+  children: TodoTreeNode[];
+  ownDurationHours: number;
+  subtreeDurationHours: number;
+  completedDurationHours: number;
+  percentComplete: number;
+  descendantCount: number;
+}
+
+export interface VpnStatus {
+  allowed: boolean;
+  enforced: boolean;
+  clientIp: string;
+  reason: string;
+  configuredCidrs: string[];
+  headerConfigured: boolean;
+}
+
+export interface SystemHealth {
+  version: string;
+  dbMode: 'mysql' | 'local-fallback';
+  mysqlConfigured: boolean;
+  smtpConfigured: boolean;
+  vpn: VpnStatus;
+}

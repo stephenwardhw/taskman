@@ -1,0 +1,153 @@
+import type { TaskList, TodoItem, UserPublic } from '../src/types/taskman.ts';
+
+function escapeIcsText(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/\r?\n/g, '\\n')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,');
+}
+
+function foldIcsLine(line: string): string {
+  const maxBytes = 74;
+  if (Buffer.byteLength(line, 'utf8') <= maxBytes) return line;
+  const parts: string[] = [];
+  let current = '';
+  for (const ch of line) {
+    if (Buffer.byteLength(current + ch, 'utf8') > maxBytes) {
+      parts.push(current);
+      current = ' ' + ch;
+    } else {
+      current += ch;
+    }
+  }
+  if (current) parts.push(current);
+  return parts.join('\r\n');
+}
+
+function formatDateCompact(dateStr: string): string {
+  return dateStr.replace(/-/g, '');
+}
+
+function addDaysToDate(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}${mm}${dd}`;
+}
+
+function formatLocalDateTime(dt: Date): string {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  const ss = String(dt.getSeconds()).padStart(2, '0');
+  return `${y}${m}${d}T${hh}${mm}${ss}`;
+}
+
+function formatUtcStamp(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) {
+    return '20260101T000000Z';
+  }
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  const hh = String(dt.getUTCHours()).padStart(2, '0');
+  const mm = String(dt.getUTCMinutes()).padStart(2, '0');
+  const ss = String(dt.getUTCSeconds()).padStart(2, '0');
+  return `${y}${m}${d}T${hh}${mm}${ss}Z`;
+}
+
+export function buildUserIcsFeed(
+  user: UserPublic,
+  lists: TaskList[],
+  todos: TodoItem[]
+): string {
+  const listById = new Map(lists.map((l) => [l.id, l]));
+  const todoById = new Map(todos.map((t) => [t.id, t]));
+
+  const buildPath = (todo: TodoItem): string => {
+    const names: string[] = [];
+    let cur: TodoItem | undefined = todo;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      names.unshift(cur.title);
+      cur = cur.parentId ? todoById.get(cur.parentId) : undefined;
+    }
+    return names.join(' > ');
+  };
+
+  const lines: string[] = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//taskman//Task Calendar//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    `X-WR-CALNAME:${escapeIcsText(`taskman - ${user.name}`)}`,
+  ];
+
+  for (const todo of todos) {
+    if (!todo.startDate) continue;
+    const list = listById.get(todo.listId);
+    const listTitle = list ? list.title : 'Tasks';
+
+    lines.push('BEGIN:VEVENT');
+    lines.push(`UID:${todo.id}@taskman.local`);
+    lines.push(`DTSTAMP:${formatUtcStamp(todo.updatedAt || todo.createdAt)}`);
+
+    if (todo.startTime) {
+      const [y, m, d] = todo.startDate.split('-').map(Number);
+      const [hh, mm] = todo.startTime.split(':').map(Number);
+      const startDt = new Date(y, m - 1, d, hh || 0, mm || 0, 0);
+      const hours =
+        todo.durationValue && todo.durationValue > 0
+          ? todo.durationUnit === 'days'
+            ? todo.durationValue * 24
+            : todo.durationValue
+          : 1;
+      const endDt = new Date(startDt.getTime() + hours * 3600 * 1000);
+      lines.push(`DTSTART:${formatLocalDateTime(startDt)}`);
+      lines.push(`DTEND:${formatLocalDateTime(endDt)}`);
+    } else {
+      const days =
+        todo.durationValue && todo.durationValue > 0
+          ? todo.durationUnit === 'days'
+            ? Math.max(1, Math.ceil(todo.durationValue))
+            : Math.max(1, Math.ceil(todo.durationValue / 24))
+          : 1;
+      lines.push(`DTSTART;VALUE=DATE:${formatDateCompact(todo.startDate)}`);
+      lines.push(`DTEND;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`);
+    }
+
+    const summaryPrefix = todo.completed ? '[Done] ' : '';
+    lines.push(`SUMMARY:${escapeIcsText(`${summaryPrefix}${todo.title}`)}`);
+
+    const descParts: string[] = [`List: ${listTitle}`];
+    const hierarchy = buildPath(todo);
+    if (hierarchy && hierarchy !== todo.title) {
+      descParts.push(`Path: ${hierarchy}`);
+    }
+    if (todo.durationValue) {
+      descParts.push(`Duration: ${todo.durationValue} ${todo.durationUnit}`);
+    }
+    if (todo.completed && todo.completedByName) {
+      descParts.push(`Completed by: ${todo.completedByName}`);
+    }
+    if (todo.notes) {
+      descParts.push('', todo.notes);
+    }
+
+    lines.push(`DESCRIPTION:${escapeIcsText(descParts.join('\n'))}`);
+    lines.push(`CATEGORIES:${escapeIcsText(listTitle)}`);
+    lines.push(`STATUS:${todo.completed ? 'COMPLETED' : 'NEEDS-ACTION'}`);
+    lines.push('END:VEVENT');
+  }
+
+  lines.push('END:VCALENDAR');
+  return lines.map(foldIcsLine).join('\r\n') + '\r\n';
+}

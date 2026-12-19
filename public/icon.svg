@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0F172A"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" stroke="#1E293B" stroke-width="4"/>
+  <!-- Tree spine & branches -->
+  <path d="M164 156V328C164 345.673 178.327 360 196 360H252" stroke="#60A5FA" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M164 248H252" stroke="#60A5FA" stroke-width="24" stroke-linecap="round"/>
+  <!-- Root task node (completed check) -->
+  <rect x="116" y="108" width="96" height="96" rx="26" fill="#2563EB"/>
+  <path d="M142 156L158 172L190 138" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Branch 1 task bar -->
+  <rect x="252" y="220" width="144" height="56" rx="18" fill="#F8FAFC"/>
+  <circle cx="282" cy="248" r="10" fill="#2563EB"/>
+  <rect x="306" y="241" width="66" height="14" rx="7" fill="#CBD5E1"/>
+  <!-- Branch 2 task bar -->
+  <rect x="252" y="332" width="144" height="56" rx="18" fill="#1E293B" stroke="#334155" stroke-width="4"/>
+  <circle cx="282" cy="360" r="10" fill="#10B981"/>
+  <rect x="306" y="353" width="54" height="14" rx="7" fill="#475569"/>
+</svg>

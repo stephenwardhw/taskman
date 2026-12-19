@@ -1,0 +1,1366 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Calendar,
+  CheckCircle2,
+  FolderKanban,
+  ListTodo,
+  LogOut,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Shield,
+  Users,
+  WifiOff,
+} from 'lucide-react';
+import { BUILD_VERSION } from './buildInfo.ts';
+import { AdminConsole } from './components/AdminConsole.tsx';
+import { AuthScreen } from './components/AuthScreen.tsx';
+import { CalendarModal } from './components/CalendarModal.tsx';
+import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog.tsx';
+import { ListModal } from './components/ListModal.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { TaskModal } from './components/TaskModal.tsx';
+import { TaskmanLogo } from './components/TaskmanLogo.tsx';
+import { TodoTreeItem } from './components/TodoTreeItem.tsx';
+import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
+import type {
+  DurationUnit,
+  ShareMode,
+  SharePermission,
+  TaskList,
+  TaskListShare,
+  TodoItem,
+  TodoTreeNode,
+  UserPublic,
+} from './types/taskman.ts';
+import {
+  clearLastUserPointer,
+  loadOfflineSnapshot,
+  saveOfflineSnapshot,
+  syncPendingOperations,
+} from './utils/offlineSync.ts';
+import type { OfflineOperation } from './utils/offlineSync.ts';
+import { buildTodoTree, formatDurationHours } from './utils/taskTree.ts';
+
+type ViewSection = 'tasks' | 'lists' | 'admin' | 'account';
+type TaskFilter = 'all' | 'active' | 'completed';
+
+interface DirectoryUser {
+  id: string;
+  name: string;
+  email: string;
+}
+
+function collectDescendantSet(todos: TodoItem[], rootId: string): Set<string> {
+  const byParent = new Map<string, string[]>();
+  for (const t of todos) {
+    if (t.parentId) {
+      const list = byParent.get(t.parentId) || [];
+      list.push(t.id);
+      byParent.set(t.parentId, list);
+    }
+  }
+  const out = new Set<string>();
+  const stack = [...(byParent.get(rootId) || [])];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (!out.has(id)) {
+      out.add(id);
+      const children = byParent.get(id);
+      if (children) stack.push(...children);
+    }
+  }
+  return out;
+}
+
+function filterTree(nodes: TodoTreeNode[], query: string, filter: TaskFilter): TodoTreeNode[] {
+  const q = query.trim().toLowerCase();
+  const matchesSelf = (node: TodoTreeNode) => {
+    const matchesText =
+      !q ||
+      node.title.toLowerCase().includes(q) ||
+      node.notes.toLowerCase().includes(q) ||
+      (node.completedByName || '').toLowerCase().includes(q);
+    const matchesStatus =
+      filter === 'all' || (filter === 'active' ? !node.completed : node.completed);
+    return matchesText && matchesStatus;
+  };
+
+  const out: TodoTreeNode[] = [];
+  for (const node of nodes) {
+    const filteredChildren = filterTree(node.children, query, filter);
+    if (matchesSelf(node) || filteredChildren.length > 0) {
+      out.push({ ...node, children: filteredChildren });
+    }
+  }
+  return out;
+}
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+  const initialResetToken = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('resetToken');
+  }, []);
+
+  const [bootLoading, setBootLoading] = useState(true);
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+
+  // Bearer token held strictly in React memory (never localStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
+  const [offlineModeActive, setOfflineModeActive] = useState(false);
+
+  const [lists, setLists] = useState<TaskList[]>([]);
+  const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [directory, setDirectory] = useState<DirectoryUser[]>([]);
+  const [pendingOps, setPendingOps] = useState<OfflineOperation[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const [selectedListId, setSelectedListId] = useState<string | null>(null);
+  const [viewSection, setViewSection] = useState<ViewSection>('tasks');
+  const [filter, setFilter] = useState<TaskFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Modals
+  const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [editingTodo, setEditingTodo] = useState<TodoItem | null>(null);
+  const [defaultParentId, setDefaultParentId] = useState<string | null>(null);
+
+  const [listModalOpen, setListModalOpen] = useState(false);
+  const [editingList, setEditingList] = useState<TaskList | null>(null);
+  const [calendarModalOpen, setCalendarModalOpen] = useState(false);
+
+  // Database deletion confirmation dialogs
+  const [deleteTodoTarget, setDeleteTodoTarget] = useState<TodoTreeNode | null>(null);
+  const [deleteListTarget, setDeleteListTarget] = useState<TaskList | null>(null);
+  const [deleteCollabTarget, setDeleteCollabTarget] = useState<{ listId: string; share: TaskListShare } | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const cachedSnapshot = useMemo(() => loadOfflineSnapshot(currentUser?.id), [currentUser?.id]);
+
+  const apiFetch = useCallback(
+    async (path: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers || {});
+      if (init?.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      if (authToken) {
+        headers.set('Authorization', `Bearer ${authToken}`);
+      }
+      return fetch(path, { ...init, headers });
+    },
+    [authToken]
+  );
+
+  // Initial server status check
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      if (!isOnline) {
+        if (active) setBootLoading(false);
+        return;
+      }
+      try {
+        const res = await fetch('/api/auth/status');
+        if (res.ok) {
+          const data = (await res.json()) as { needsBootstrap: boolean };
+          if (active) setNeedsBootstrap(data.needsBootstrap);
+        }
+      } catch {
+        // Offline / server unreachable
+      } finally {
+        if (active) setBootLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isOnline]);
+
+  // Persist offline snapshot whenever workspace changes
+  useEffect(() => {
+    if (!currentUser) return;
+    saveOfflineSnapshot({
+      user: currentUser,
+      lists,
+      todos,
+      pendingOps,
+      lastSyncedAt: new Date().toISOString(),
+    });
+  }, [currentUser, lists, todos, pendingOps]);
+
+  const refreshWorkspace = useCallback(async () => {
+    if (!authToken || !isOnline) return;
+    setWorkspaceError(null);
+    try {
+      const [listsRes, todosRes, dirRes] = await Promise.all([
+        apiFetch('/api/lists'),
+        apiFetch('/api/todos'),
+        apiFetch('/api/users/directory'),
+      ]);
+      if (listsRes.status === 401) {
+        setAuthToken(null);
+        setCurrentUser(null);
+        return;
+      }
+      if (!listsRes.ok || !todosRes.ok) {
+        throw new Error('Failed to refresh workspace.');
+      }
+      const listsJson = (await listsRes.json()) as { lists: TaskList[] };
+      const todosJson = (await todosRes.json()) as { todos: TodoItem[] };
+      const dirJson = dirRes.ok ? ((await dirRes.json()) as { users: DirectoryUser[] }) : { users: [] };
+
+      setLists(listsJson.lists);
+      setTodos(todosJson.todos);
+      setDirectory(dirJson.users);
+      setSelectedListId((prev) => {
+        if (prev && listsJson.lists.some((l) => l.id === prev)) return prev;
+        return listsJson.lists[0]?.id || null;
+      });
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Unable to sync with server.');
+    }
+  }, [authToken, isOnline, apiFetch]);
+
+  const flushOfflineQueue = useCallback(async () => {
+    if (!authToken || !isOnline || pendingOps.length === 0 || syncing) return;
+    setSyncing(true);
+    try {
+      const { remainingOps } = await syncPendingOperations(pendingOps, apiFetch);
+      setPendingOps(remainingOps);
+      await refreshWorkspace();
+    } finally {
+      setSyncing(false);
+    }
+  }, [authToken, isOnline, pendingOps, syncing, apiFetch, refreshWorkspace]);
+
+  // Initial load & auto-sync when authenticated + online
+  useEffect(() => {
+    if (!authToken || !currentUser || !isOnline) return;
+    const snap = loadOfflineSnapshot(currentUser.id);
+    if (snap && snap.pendingOps.length > 0) {
+      setPendingOps(snap.pendingOps);
+      setSyncing(true);
+      syncPendingOperations(snap.pendingOps, apiFetch)
+        .then(({ remainingOps }) => {
+          setPendingOps(remainingOps);
+          return refreshWorkspace();
+        })
+        .finally(() => setSyncing(false));
+    } else {
+      refreshWorkspace();
+    }
+  }, [authToken, currentUser, isOnline, apiFetch, refreshWorkspace]);
+
+  // Auto-flush queued mutations when reconnecting
+  useEffect(() => {
+    if (isOnline && authToken && pendingOps.length > 0) {
+      flushOfflineQueue();
+    }
+  }, [isOnline, authToken, pendingOps.length, flushOfflineQueue]);
+
+  const handleAuthenticated = (token: string, user: UserPublic) => {
+    if (typeof window !== 'undefined' && window.location.search.includes('resetToken')) {
+      window.history.replaceState({}, '', '/');
+    }
+    setAuthToken(token);
+    setCurrentUser(user);
+    setOfflineModeActive(false);
+    setViewSection('tasks');
+  };
+
+  const handleContinueOffline = () => {
+    const snap = loadOfflineSnapshot();
+    if (!snap) return;
+    setCurrentUser(snap.user);
+    setLists(snap.lists);
+    setTodos(snap.todos);
+    setPendingOps(snap.pendingOps);
+    setSelectedListId(snap.lists[0]?.id || null);
+    setOfflineModeActive(true);
+  };
+
+  const handleSignOut = async () => {
+    if (authToken && isOnline) {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // Ignore network errors on signout
+      }
+    }
+    clearLastUserPointer();
+    setAuthToken(null);
+    setCurrentUser(null);
+    setOfflineModeActive(false);
+    setLists([]);
+    setTodos([]);
+    setPendingOps([]);
+    setSelectedListId(null);
+  };
+
+  const activeList = useMemo(
+    () => lists.find((l) => l.id === selectedListId) || lists[0] || null,
+    [lists, selectedListId]
+  );
+
+  const canEditActiveList = activeList ? activeList.myPermission === 'owner' || activeList.myPermission === 'editor' : false;
+
+  const activeListTodos = useMemo(
+    () => (activeList ? todos.filter((t) => t.listId === activeList.id) : []),
+    [activeList, todos]
+  );
+
+  const fullTree = useMemo(() => buildTodoTree(activeListTodos), [activeListTodos]);
+  const visibleTree = useMemo(() => filterTree(fullTree, searchQuery, filter), [fullTree, searchQuery, filter]);
+
+  const listSummary = useMemo(() => {
+    let totalHours = 0;
+    let doneHours = 0;
+    for (const root of fullTree) {
+      const weight = root.subtreeDurationHours > 0 ? root.subtreeDurationHours : 1;
+      totalHours += weight;
+      doneHours += (root.percentComplete / 100) * weight;
+    }
+    const pct = totalHours > 0 ? Math.round((doneHours / totalHours) * 100) : 0;
+    const explicitHours = fullTree.reduce((acc, n) => acc + n.subtreeDurationHours, 0);
+    return {
+      totalTasks: activeListTodos.length,
+      completedTasks: activeListTodos.filter((t) => t.completed).length,
+      percentComplete: activeListTodos.length > 0 ? pct : 0,
+      explicitDuration: explicitHours > 0 ? formatDurationHours(explicitHours) : null,
+    };
+  }, [fullTree, activeListTodos]);
+
+  const scheduledCount = useMemo(() => todos.filter((t) => Boolean(t.startDate)).length, [todos]);
+
+  // Mutation handlers (online + offline queue)
+  const handleSaveTask = async (payload: {
+    title: string;
+    notes: string;
+    parentId: string | null;
+    startDate: string | null;
+    startTime: string | null;
+    durationValue: number | null;
+    durationUnit: DurationUnit;
+  }) => {
+    if (!activeList || !currentUser) return;
+
+    if (editingTodo) {
+      if (isOnline && authToken) {
+        const res = await apiFetch(`/api/todos/${editingTodo.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update task.');
+        setTodos((prev) => prev.map((t) => (t.id === editingTodo.id ? data.todo : t)));
+      } else {
+        const now = new Date().toISOString();
+        setTodos((prev) =>
+          prev.map((t) => (t.id === editingTodo.id ? { ...t, ...payload, updatedAt: now } : t))
+        );
+        setPendingOps((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            createdAt: now,
+            type: 'update_todo',
+            payload: { todoId: editingTodo.id, ...payload },
+          },
+        ]);
+      }
+      return;
+    }
+
+    const newId = crypto.randomUUID();
+    if (isOnline && authToken) {
+      const res = await apiFetch(`/api/lists/${activeList.id}/todos`, {
+        method: 'POST',
+        body: JSON.stringify({ id: newId, ...payload }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create task.');
+      setTodos((prev) => [...prev, data.todo]);
+    } else {
+      const now = new Date().toISOString();
+      const optimistic: TodoItem = {
+        id: newId,
+        listId: activeList.id,
+        parentId: payload.parentId,
+        title: payload.title,
+        notes: payload.notes,
+        startDate: payload.startDate,
+        startTime: payload.startTime,
+        durationValue: payload.durationValue,
+        durationUnit: payload.durationUnit,
+        completed: false,
+        completedByUserId: null,
+        completedByName: null,
+        completedAt: null,
+        createdByUserId: currentUser.id,
+        createdByName: currentUser.name,
+        sortOrder: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setTodos((prev) => [...prev, optimistic]);
+      setPendingOps((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          createdAt: now,
+          type: 'create_todo',
+          payload: { id: newId, listId: activeList.id, ...payload },
+        },
+      ]);
+    }
+  };
+
+  const handleToggleComplete = async (node: TodoTreeNode) => {
+    if (!currentUser || !canEditActiveList) return;
+    const nextCompleted = !node.completed;
+    const now = new Date().toISOString();
+
+    // Optimistic update recording who completed it
+    setTodos((prev) =>
+      prev.map((t) =>
+        t.id === node.id
+          ? {
+              ...t,
+              completed: nextCompleted,
+              completedByUserId: nextCompleted ? currentUser.id : null,
+              completedByName: nextCompleted ? currentUser.name : null,
+              completedAt: nextCompleted ? now : null,
+              updatedAt: now,
+            }
+          : t
+      )
+    );
+
+    if (isOnline && authToken) {
+      const res = await apiFetch(`/api/todos/${node.id}/complete`, {
+        method: 'PATCH',
+        body: JSON.stringify({ completed: nextCompleted }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { todo: TodoItem };
+        setTodos((prev) => prev.map((t) => (t.id === node.id ? data.todo : t)));
+      }
+    } else {
+      setPendingOps((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          createdAt: now,
+          type: 'toggle_complete',
+          payload: { todoId: node.id, completed: nextCompleted },
+        },
+      ]);
+    }
+  };
+
+  const handleConfirmDeleteTodo = async () => {
+    if (!deleteTodoTarget) return;
+    setDeleteBusy(true);
+    try {
+      const idsToDelete = collectDescendantSet(todos, deleteTodoTarget.id);
+      idsToDelete.add(deleteTodoTarget.id);
+
+      if (isOnline && authToken) {
+        const res = await apiFetch(`/api/todos/${deleteTodoTarget.id}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json();
+          throw new Error(data.error || 'Failed to delete task.');
+        }
+      } else {
+        setPendingOps((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            createdAt: new Date().toISOString(),
+            type: 'delete_todo',
+            payload: { todoId: deleteTodoTarget.id },
+          },
+        ]);
+      }
+      setTodos((prev) => prev.filter((t) => !idsToDelete.has(t.id)));
+      setDeleteTodoTarget(null);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Delete failed.');
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleSaveList = async (payload: {
+    title: string;
+    description: string;
+    color: string;
+    shareMode: ShareMode;
+    allUsersPermission: SharePermission;
+    shares: Array<{ userId: string; permission: SharePermission }>;
+  }) => {
+    if (!currentUser) return;
+
+    if (editingList) {
+      if (isOnline && authToken) {
+        const res = await apiFetch(`/api/lists/${editingList.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title: payload.title,
+            description: payload.description,
+            color: payload.color,
+            shareMode: payload.shareMode,
+            allUsersPermission: payload.allUsersPermission,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update list.');
+
+        if (payload.shareMode === 'shared_users') {
+          const shareRes = await apiFetch(`/api/lists/${editingList.id}/shares`, {
+            method: 'PUT',
+            body: JSON.stringify({ shares: payload.shares }),
+          });
+          if (shareRes.ok) {
+            const shareJson = (await shareRes.json()) as { shares: TaskListShare[] };
+            data.list.shares = shareJson.shares;
+          }
+        }
+        setLists((prev) => prev.map((l) => (l.id === editingList.id ? data.list : l)));
+      } else {
+        const now = new Date().toISOString();
+        setLists((prev) =>
+          prev.map((l) =>
+            l.id === editingList.id
+              ? {
+                  ...l,
+                  title: payload.title,
+                  description: payload.description,
+                  color: payload.color,
+                  shareMode: payload.shareMode,
+                  allUsersPermission: payload.allUsersPermission,
+                  updatedAt: now,
+                }
+              : l
+          )
+        );
+        setPendingOps((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            createdAt: now,
+            type: 'update_list',
+            payload: {
+              listId: editingList.id,
+              title: payload.title,
+              description: payload.description,
+              color: payload.color,
+              shareMode: payload.shareMode,
+              allUsersPermission: payload.allUsersPermission,
+            },
+          },
+        ]);
+      }
+      return;
+    }
+
+    if (isOnline && authToken) {
+      const res = await apiFetch('/api/lists', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create list.');
+      setLists((prev) => [...prev, data.list]);
+      setSelectedListId(data.list.id);
+      setViewSection('tasks');
+    } else {
+      const tempId = `temp-${crypto.randomUUID()}`;
+      const now = new Date().toISOString();
+      const optimistic: TaskList = {
+        id: tempId,
+        ownerId: currentUser.id,
+        ownerName: currentUser.name,
+        title: payload.title,
+        description: payload.description,
+        color: payload.color,
+        shareMode: payload.shareMode,
+        allUsersPermission: payload.allUsersPermission,
+        createdAt: now,
+        updatedAt: now,
+        myPermission: 'owner',
+        shares: [],
+      };
+      setLists((prev) => [...prev, optimistic]);
+      setSelectedListId(tempId);
+      setViewSection('tasks');
+      setPendingOps((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          createdAt: now,
+          type: 'create_list',
+          payload: {
+            tempId,
+            title: payload.title,
+            description: payload.description,
+            color: payload.color,
+            shareMode: payload.shareMode,
+            allUsersPermission: payload.allUsersPermission,
+          },
+        },
+      ]);
+    }
+  };
+
+  const handleConfirmDeleteList = async () => {
+    if (!deleteListTarget) return;
+    setDeleteBusy(true);
+    try {
+      if (isOnline && authToken) {
+        const res = await apiFetch(`/api/lists/${deleteListTarget.id}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json();
+          throw new Error(data.error || 'Failed to delete task list.');
+        }
+      } else {
+        setPendingOps((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            createdAt: new Date().toISOString(),
+            type: 'delete_list',
+            payload: { listId: deleteListTarget.id },
+          },
+        ]);
+      }
+
+      const remaining = lists.filter((l) => l.id !== deleteListTarget.id);
+      setLists(remaining);
+      setTodos((prev) => prev.filter((t) => t.listId !== deleteListTarget.id));
+      if (selectedListId === deleteListTarget.id) {
+        setSelectedListId(remaining[0]?.id || null);
+      }
+      setDeleteListTarget(null);
+      setListModalOpen(false);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Delete failed.');
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleRequestRemoveCollaborator = (listId: string, share: TaskListShare): Promise<void> => {
+    return new Promise((resolve) => {
+      setDeleteCollabTarget({ listId, share });
+      // Store resolve callback via state action in confirm handler; resolve cleanly after confirmation
+      collabResolveRef.current = resolve;
+    });
+  };
+  const collabResolveRef = React.useRef<(() => void) | null>(null);
+
+  const handleConfirmRemoveCollaborator = async () => {
+    if (!deleteCollabTarget) return;
+    setDeleteBusy(true);
+    try {
+      const res = await apiFetch(`/api/lists/${deleteCollabTarget.listId}/shares/${deleteCollabTarget.share.userId}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        setLists((prev) =>
+          prev.map((l) =>
+            l.id === deleteCollabTarget.listId
+              ? { ...l, shares: (l.shares || []).filter((s) => s.userId !== deleteCollabTarget.share.userId) }
+              : l
+          )
+        );
+        collabResolveRef.current?.();
+      }
+    } finally {
+      collabResolveRef.current = null;
+      setDeleteCollabTarget(null);
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleRotateIcalToken = async () => {
+    if (!isOnline || !authToken) return;
+    const res = await apiFetch('/api/auth/rotate-ical-token', { method: 'POST' });
+    if (res.ok) {
+      const data = (await res.json()) as { user: UserPublic };
+      setCurrentUser(data.user);
+    }
+  };
+
+  if (bootLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50">
+        <div className="flex items-center gap-3 text-sm font-medium text-slate-600">
+          <TaskmanLogo size={28} showWordmark={false} />
+          <span>Loading taskman...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthScreen
+        needsBootstrap={needsBootstrap}
+        initialResetToken={initialResetToken}
+        isOnline={isOnline}
+        offlineSnapshot={cachedSnapshot}
+        onAuthenticated={handleAuthenticated}
+        onContinueOffline={handleContinueOffline}
+        onBootstrapComplete={() => setNeedsBootstrap(false)}
+      />
+    );
+  }
+
+  const myLists = lists.filter((l) => l.myPermission === 'owner');
+  const sharedLists = lists.filter((l) => l.myPermission !== 'owner');
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:w-68 lg:shrink-0 lg:flex-col border-r border-slate-200 bg-white">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+          <TaskmanLogo size={30} />
+          <span className="font-mono text-[11px] text-slate-400 tabular-nums">v{BUILD_VERSION}</span>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
+          <div>
+            <div className="flex items-center justify-between px-2 mb-2">
+              <span className="text-xs font-semibold text-slate-500">My Lists</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingList(null);
+                  setListModalOpen(true);
+                }}
+                aria-label="Create task list"
+                className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+            </div>
+
+            {myLists.length === 0 ? (
+              <p className="px-2 text-xs text-slate-400">No personal lists yet.</p>
+            ) : (
+              <div className="space-y-1">
+                {myLists.map((list) => {
+                  const count = todos.filter((t) => t.listId === list.id && !t.completed).length;
+                  const active = viewSection === 'tasks' && activeList?.id === list.id;
+                  return (
+                    <button
+                      key={list.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedListId(list.id);
+                        setViewSection('tasks');
+                      }}
+                      className={`w-full min-h-[40px] flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm transition-colors ${
+                        active ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
+                        <span className="truncate">{list.title}</span>
+                      </span>
+                      <span className="font-mono text-xs text-slate-400 tabular-nums shrink-0">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {sharedLists.length > 0 && (
+            <div>
+              <div className="px-2 mb-2 flex items-center gap-1.5">
+                <Users className="h-3.5 w-3.5 text-slate-400" />
+                <span className="text-xs font-semibold text-slate-500">Shared With Me</span>
+              </div>
+              <div className="space-y-1">
+                {sharedLists.map((list) => {
+                  const count = todos.filter((t) => t.listId === list.id && !t.completed).length;
+                  const active = viewSection === 'tasks' && activeList?.id === list.id;
+                  return (
+                    <button
+                      key={list.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedListId(list.id);
+                        setViewSection('tasks');
+                      }}
+                      className={`w-full min-h-[40px] flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm transition-colors ${
+                        active ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
+                        <span className="truncate">{list.title}</span>
+                      </span>
+                      <span className="font-mono text-xs text-slate-400 tabular-nums shrink-0">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="border-t border-slate-100 p-3 space-y-1">
+          <button
+            type="button"
+            onClick={() => setCalendarModalOpen(true)}
+            className="w-full min-h-[40px] flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors"
+          >
+            <Calendar className="h-4 w-4 text-slate-500" />
+            <span>iCal Calendar Feed</span>
+          </button>
+
+          {currentUser.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => setViewSection('admin')}
+              className={`w-full min-h-[40px] flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                viewSection === 'admin' ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Shield className="h-4 w-4" />
+              <span>Admin Console</span>
+            </button>
+          )}
+
+          <div className="pt-2 mt-2 border-t border-slate-100 flex items-center justify-between gap-2 px-2">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-semibold text-slate-900">{currentUser.name}</p>
+              <p className="truncate text-[11px] text-slate-500">{currentUser.email}</p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title="Sign out"
+              aria-label="Sign out"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Top Bar (compact <= 56px) */}
+      <header className="lg:hidden sticky top-0 z-30 h-14 flex items-center justify-between gap-4 border-b border-slate-200 bg-white/95 backdrop-blur-md px-4">
+        <TaskmanLogo size={28} />
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton compact />
+          {viewSection === 'tasks' && activeList && canEditActiveList && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingTodo(null);
+                setDefaultParentId(null);
+                setTaskModalOpen(true);
+              }}
+              aria-label="New task"
+              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Task</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Workspace */}
+      <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-0">
+        {/* Desktop Top Bar */}
+        <header className="hidden lg:flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-8 py-4">
+          <div className="min-w-0">
+            <h1 className="text-xl font-bold text-slate-900 truncate">
+              {viewSection === 'admin'
+                ? 'Administration'
+                : activeList
+                  ? activeList.title
+                  : 'Workspace'}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <PWAInstallButton />
+            {viewSection === 'tasks' && activeList && (
+              <>
+                {activeList.myPermission === 'owner' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingList(activeList);
+                      setListModalOpen(true);
+                    }}
+                    className="min-h-[40px] inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Settings className="h-4 w-4" />
+                    <span>List &amp; Sharing</span>
+                  </button>
+                )}
+                {canEditActiveList && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingTodo(null);
+                      setDefaultParentId(null);
+                      setTaskModalOpen(true);
+                    }}
+                    className="min-h-[40px] inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap"
+                  >
+                    <Plus className="h-4 w-4" />
+                    <span>New Task</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </header>
+
+        {/* Connectivity / Sync Banner */}
+        {(!isOnline || offlineModeActive || pendingOps.length > 0 || workspaceError) && (
+          <div className="border-b border-amber-200 bg-amber-50 px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900">
+            <div className="flex items-center gap-2">
+              <WifiOff className="h-4 w-4 text-amber-600 shrink-0" />
+              <span>
+                {!isOnline
+                  ? `Offline mode active${pendingOps.length > 0 ? ` · ${pendingOps.length} queued change(s)` : ''}`
+                  : offlineModeActive && !authToken
+                    ? 'Viewing cached offline workspace. Sign in to sync changes with MySQL.'
+                    : workspaceError || `${pendingOps.length} offline change(s) ready to sync.`}
+              </span>
+            </div>
+
+            {isOnline && !authToken && offlineModeActive && (
+              <button
+                type="button"
+                onClick={() => setCurrentUser(null)}
+                className="rounded-lg bg-amber-700 px-3 py-1 font-semibold text-white hover:bg-amber-800"
+              >
+                Sign In to Sync
+              </button>
+            )}
+
+            {isOnline && authToken && pendingOps.length > 0 && (
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={flushOfflineQueue}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3 py-1 font-semibold text-white hover:bg-amber-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+          {viewSection === 'admin' && currentUser.role === 'admin' ? (
+            <AdminConsole currentUser={currentUser} apiFetch={apiFetch} isOnline={isOnline} />
+          ) : viewSection === 'lists' ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-lg font-bold text-slate-900">Task Lists</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingList(null);
+                    setListModalOpen(true);
+                  }}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>New List</span>
+                </button>
+              </div>
+              <div className="space-y-2.5">
+                {lists.map((list) => {
+                  const total = todos.filter((t) => t.listId === list.id).length;
+                  const done = todos.filter((t) => t.listId === list.id && t.completed).length;
+                  return (
+                    <div
+                      key={list.id}
+                      className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedListId(list.id);
+                          setViewSection('tasks');
+                        }}
+                        className="flex-1 min-w-0 text-left"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
+                          <p className="truncate text-sm font-bold text-slate-900">{list.title}</p>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {list.myPermission === 'owner' ? 'Owned by you' : `Shared by ${list.ownerName}`}
+                          <span aria-hidden="true"> · </span>
+                          <span className="font-mono tabular-nums">{done}/{total}</span> tasks
+                        </p>
+                      </button>
+                      {list.myPermission === 'owner' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingList(list);
+                            setListModalOpen(true);
+                          }}
+                          aria-label={`Settings for ${list.title}`}
+                          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50"
+                        >
+                          <Settings className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : viewSection === 'account' ? (
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-slate-200 bg-white p-6">
+                <h2 className="text-lg font-bold text-slate-900">{currentUser.name}</h2>
+                <p className="text-sm text-slate-500">
+                  {currentUser.email} · {currentUser.role === 'admin' ? 'Administrator' : 'Regular User'}
+                </p>
+                <div className="mt-5 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setCalendarModalOpen(true)}
+                    className="w-full min-h-[44px] flex items-center justify-between rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    <span>Personal iCal Feed</span>
+                    <Calendar className="h-4 w-4 text-blue-600" />
+                  </button>
+                  {currentUser.role === 'admin' && (
+                    <button
+                      type="button"
+                      onClick={() => setViewSection('admin')}
+                      className="w-full min-h-[44px] flex items-center justify-between rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+                    >
+                      <span>Admin Console</span>
+                      <Shield className="h-4 w-4 text-slate-700" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="w-full min-h-[44px] flex items-center justify-between rounded-xl border border-red-200 bg-red-50 px-4 text-sm font-semibold text-red-700 hover:bg-red-100"
+                  >
+                    <span>Sign Out</span>
+                    <LogOut className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : !activeList ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center">
+              <FolderKanban className="mx-auto h-10 w-10 text-slate-400" />
+              <h2 className="mt-3 text-lg font-bold text-slate-900">Create your first task list</h2>
+              <p className="mt-1 text-sm text-slate-500">
+                Organize tasks into hierarchical trees, share lists with teammates, and track duration rollups.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingList(null);
+                  setListModalOpen(true);
+                }}
+                className="mt-5 min-h-[44px] inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 text-sm font-semibold text-white hover:bg-blue-700"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Create Task List</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* List Header & Summary Strip */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2.5">
+                      <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: activeList.color }} />
+                      <h2 className="text-lg font-bold text-slate-900 truncate">{activeList.title}</h2>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {activeList.myPermission === 'owner'
+                        ? activeList.shareMode === 'private'
+                          ? 'Private list'
+                          : activeList.shareMode === 'all_users'
+                            ? `Shared with all users (${activeList.allUsersPermission})`
+                            : `Shared with ${activeList.shares?.length || 0} collaborator(s)`
+                        : `Shared by ${activeList.ownerName} · Your access: ${activeList.myPermission}`}
+                      {activeList.description ? ` · ${activeList.description}` : ''}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-4 shrink-0">
+                    <div className="text-right">
+                      <p className="font-mono text-lg font-bold text-slate-900 tabular-nums">
+                        {listSummary.percentComplete}%
+                      </p>
+                      <p className="text-xs text-slate-500 font-mono tabular-nums">
+                        {listSummary.completedTasks}/{listSummary.totalTasks} done
+                        {listSummary.explicitDuration ? ` · ${listSummary.explicitDuration}` : ''}
+                      </p>
+                    </div>
+                    {activeList.myPermission === 'owner' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingList(activeList);
+                          setListModalOpen(true);
+                        }}
+                        aria-label="List settings"
+                        className="lg:hidden min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-600"
+                      >
+                        <Settings className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Search & Segmented Status Filter */}
+                <div className="mt-4 pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="relative flex-1 max-w-sm">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Filter tasks or completer..."
+                      className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'active', label: 'Active' },
+                        { id: 'completed', label: 'Completed' },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setFilter(tab.id)}
+                        className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                          filter === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Task Tree */}
+              {visibleTree.length === 0 ? (
+                <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center">
+                  <CheckCircle2 className="mx-auto h-9 w-9 text-slate-300" />
+                  <p className="mt-3 text-sm font-semibold text-slate-900">
+                    {activeListTodos.length === 0 ? 'No tasks in this list yet' : 'No matching tasks'}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {activeListTodos.length === 0
+                      ? 'Add a root task with optional start date, time, and duration, then nest sub-tasks underneath.'
+                      : 'Try clearing your search or status filter.'}
+                  </p>
+                  {canEditActiveList && activeListTodos.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTodo(null);
+                        setDefaultParentId(null);
+                        setTaskModalOpen(true);
+                      }}
+                      className="mt-4 min-h-[42px] inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-700"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span>Add First Task</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {visibleTree.map((node) => (
+                    <TodoTreeItem
+                      key={node.id}
+                      node={node}
+                      depth={0}
+                      canEdit={canEditActiveList}
+                      onToggleComplete={handleToggleComplete}
+                      onAddSubTodo={(parent) => {
+                        setEditingTodo(null);
+                        setDefaultParentId(parent.id);
+                        setTaskModalOpen(true);
+                      }}
+                      onEdit={(item) => {
+                        setEditingTodo(item);
+                        setDefaultParentId(item.parentId);
+                        setTaskModalOpen(true);
+                      }}
+                      onRequestDelete={(item) => setDeleteTodoTarget(item)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Tab Bar */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe"
+      >
+        <div className="grid grid-cols-4 h-16 items-center">
+          <button
+            type="button"
+            onClick={() => setViewSection('tasks')}
+            className={`flex flex-col items-center justify-center min-h-[44px] ${
+              viewSection === 'tasks' ? 'text-blue-600' : 'text-slate-500'
+            }`}
+          >
+            <ListTodo className="h-5 w-5" />
+            <span className="mt-1 text-[10px] font-semibold">Tasks</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setViewSection('lists')}
+            className={`flex flex-col items-center justify-center min-h-[44px] ${
+              viewSection === 'lists' ? 'text-blue-600' : 'text-slate-500'
+            }`}
+          >
+            <FolderKanban className="h-5 w-5" />
+            <span className="mt-1 text-[10px] font-semibold">Lists</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCalendarModalOpen(true)}
+            className="flex flex-col items-center justify-center min-h-[44px] text-slate-500"
+          >
+            <Calendar className="h-5 w-5" />
+            <span className="mt-1 text-[10px] font-semibold">iCal</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setViewSection('account')}
+            className={`flex flex-col items-center justify-center min-h-[44px] ${
+              viewSection === 'account' || viewSection === 'admin' ? 'text-blue-600' : 'text-slate-500'
+            }`}
+          >
+            <Users className="h-5 w-5" />
+            <span className="mt-1 text-[10px] font-semibold">Account</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Modals */}
+      <TaskModal
+        open={taskModalOpen}
+        editingTodo={editingTodo}
+        defaultParentId={defaultParentId}
+        treeNodes={fullTree}
+        onClose={() => setTaskModalOpen(false)}
+        onSave={handleSaveTask}
+      />
+
+      <ListModal
+        open={listModalOpen}
+        editingList={editingList}
+        currentUserId={currentUser.id}
+        directory={directory}
+        isOnline={isOnline && Boolean(authToken)}
+        onClose={() => setListModalOpen(false)}
+        onSave={handleSaveList}
+        onRequestDeleteList={(list) => setDeleteListTarget(list)}
+        onRequestRemoveCollaborator={handleRequestRemoveCollaborator}
+      />
+
+      <CalendarModal
+        open={calendarModalOpen}
+        user={currentUser}
+        scheduledCount={scheduledCount}
+        isOnline={isOnline && Boolean(authToken)}
+        onClose={() => setCalendarModalOpen(false)}
+        onRotateToken={handleRotateIcalToken}
+      />
+
+      {/* Deletion Confirmation Dialogs */}
+      <ConfirmDeleteDialog
+        open={Boolean(deleteTodoTarget)}
+        title="Delete Task"
+        description={
+          deleteTodoTarget
+            ? deleteTodoTarget.descendantCount > 0
+              ? `Delete "${deleteTodoTarget.title}" and its ${deleteTodoTarget.descendantCount} sub-task(s)? This removes them permanently from the database.`
+              : `Delete "${deleteTodoTarget.title}" permanently from the database?`
+            : ''
+        }
+        confirmLabel="Delete Task"
+        busy={deleteBusy}
+        onCancel={() => setDeleteTodoTarget(null)}
+        onConfirm={handleConfirmDeleteTodo}
+      />
+
+      <ConfirmDeleteDialog
+        open={Boolean(deleteListTarget)}
+        title="Delete Task List"
+        description={
+          deleteListTarget
+            ? `Permanently delete "${deleteListTarget.title}" and all ${todos.filter((t) => t.listId === deleteListTarget.id).length} task(s) inside it?`
+            : ''
+        }
+        confirmLabel="Delete List"
+        busy={deleteBusy}
+        onCancel={() => setDeleteListTarget(null)}
+        onConfirm={handleConfirmDeleteList}
+      />
+
+      <ConfirmDeleteDialog
+        open={Boolean(deleteCollabTarget)}
+        title="Remove Collaborator"
+        description={
+          deleteCollabTarget
+            ? `Remove ${deleteCollabTarget.share.userName} (${deleteCollabTarget.share.userEmail}) from this shared list?`
+            : ''
+        }
+        confirmLabel="Remove Access"
+        busy={deleteBusy}
+        onCancel={() => {
+          collabResolveRef.current = null;
+          setDeleteCollabTarget(null);
+        }}
+        onConfirm={handleConfirmRemoveCollaborator}
+      />
+    </div>
+  );
+}
