@@ -411,6 +411,7 @@ export default function App() {
         repeatMonthDays: payload.repeatMonthDays,
         repeatYearMonth: payload.repeatYearMonth,
         repeatYearDay: payload.repeatYearDay,
+        repeatYearDates: payload.repeatYearDates,
         repeatEndCount: payload.repeatEndCount,
         repeatOccurrence: 1,
         repeatSpawned: false,

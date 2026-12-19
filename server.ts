@@ -683,6 +683,7 @@ async function startServer() {
         repeatMonthDays: req.body?.repeatMonthDays,
         repeatYearMonth: req.body?.repeatYearMonth,
         repeatYearDay: req.body?.repeatYearDay,
+        repeatYearDates: req.body?.repeatYearDates,
         repeatEndCount: req.body?.repeatEndCount,
       });
 
@@ -701,6 +702,7 @@ async function startServer() {
         repeatMonthDays: rec.repeatMonthDays,
         repeatYearMonth: rec.repeatYearMonth,
         repeatYearDay: rec.repeatYearDay,
+        repeatYearDates: rec.repeatYearDates,
         repeatEndCount: rec.repeatEndCount,
         createdByUserId: req.authUser!.id,
       });
@@ -737,6 +739,7 @@ async function startServer() {
         repeatMonthDays?: number[];
         repeatYearMonth?: number | null;
         repeatYearDay?: number | null;
+        repeatYearDates?: string[];
         repeatEndCount?: number | null;
       } = {};
 
@@ -798,6 +801,7 @@ async function startServer() {
         req.body?.repeatMonthDays !== undefined ||
         req.body?.repeatYearMonth !== undefined ||
         req.body?.repeatYearDay !== undefined ||
+        req.body?.repeatYearDates !== undefined ||
         req.body?.repeatEndCount !== undefined
       ) {
         const rec = normalizeRecurrenceRule({
@@ -806,6 +810,7 @@ async function startServer() {
           repeatMonthDays: req.body?.repeatMonthDays !== undefined ? req.body.repeatMonthDays : existing.repeatMonthDays,
           repeatYearMonth: req.body?.repeatYearMonth !== undefined ? req.body.repeatYearMonth : existing.repeatYearMonth,
           repeatYearDay: req.body?.repeatYearDay !== undefined ? req.body.repeatYearDay : existing.repeatYearDay,
+          repeatYearDates: req.body?.repeatYearDates !== undefined ? req.body.repeatYearDates : existing.repeatYearDates,
           repeatEndCount: req.body?.repeatEndCount !== undefined ? req.body.repeatEndCount : existing.repeatEndCount,
         });
         patch.repeatFrequency = rec.repeatFrequency;
@@ -813,6 +818,7 @@ async function startServer() {
         patch.repeatMonthDays = rec.repeatMonthDays;
         patch.repeatYearMonth = rec.repeatYearMonth;
         patch.repeatYearDay = rec.repeatYearDay;
+        patch.repeatYearDates = rec.repeatYearDates;
         patch.repeatEndCount = rec.repeatEndCount;
       }
 

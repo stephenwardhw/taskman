@@ -37,6 +37,10 @@ const WEEKDAY_ORDER: Record<WeekdayCode, number> = {
 
 const VALID_WEEKDAYS = new Set<WeekdayCode>(['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA']);
 
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
 export function daysInMonthUtc(year: number, month1Based: number): number {
   return new Date(Date.UTC(year, month1Based, 0)).getUTCDate();
 }
@@ -50,8 +54,8 @@ function parseYmd(ymd: string): { year: number; month: number; day: number } | n
 
 function formatYmdUtc(dt: Date): string {
   const y = dt.getUTCFullYear();
-  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(dt.getUTCDate()).padStart(2, '0');
+  const m = pad2(dt.getUTCMonth() + 1);
+  const d = pad2(dt.getUTCDate());
   return `${y}-${m}-${d}`;
 }
 
@@ -83,12 +87,120 @@ export function normalizeMonthDays(raw: unknown): number[] {
   return Array.from(seen).sort((a, b) => a - b);
 }
 
+export function parseMonthDaysInput(raw: string): number[] {
+  const parts = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return normalizeMonthDays(parts);
+}
+
+function parseSingleYearDate(item: unknown): { month: number; day: number } | null {
+  if (item && typeof item === 'object' && !Array.isArray(item)) {
+    const obj = item as { month?: unknown; day?: unknown };
+    const m = Number(obj.month);
+    const d = Number(obj.day);
+    if (Number.isInteger(m) && m >= 1 && m <= 12 && Number.isInteger(d) && d >= 1) {
+      const maxD = daysInMonthUtc(2024, m);
+      return { month: m, day: Math.min(d, maxD) };
+    }
+    return null;
+  }
+
+  if (typeof item !== 'string') return null;
+  const trimmed = item.trim();
+  if (!trimmed) return null;
+
+  // Match YYYY-MM-DD
+  const ymdMatch = /^\d{4}-(\d{1,2})-(\d{1,2})$/.exec(trimmed);
+  if (ymdMatch) {
+    const m = Number(ymdMatch[1]);
+    const d = Number(ymdMatch[2]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return { month: m, day: Math.min(d, daysInMonthUtc(2024, m)) };
+    }
+    return null;
+  }
+
+  // Match MM-DD or M/D
+  const mdMatch = /^(\d{1,2})[-/](\d{1,2})$/.exec(trimmed);
+  if (mdMatch) {
+    const m = Number(mdMatch[1]);
+    const d = Number(mdMatch[2]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return { month: m, day: Math.min(d, daysInMonthUtc(2024, m)) };
+    }
+    return null;
+  }
+
+  // Match "Mar 15" or "March 15"
+  const nameMatch = /^([a-zA-Z]+)\s+(\d{1,2})$/.exec(trimmed);
+  if (nameMatch) {
+    const token = nameMatch[1].toLowerCase();
+    const mObj = MONTH_OPTIONS.find(
+      (m) => m.short.toLowerCase() === token || m.label.toLowerCase() === token
+    );
+    const d = Number(nameMatch[2]);
+    if (mObj && d >= 1 && d <= 31) {
+      return { month: mObj.value, day: Math.min(d, daysInMonthUtc(2024, mObj.value)) };
+    }
+  }
+
+  return null;
+}
+
+export function normalizeYearDates(
+  raw: unknown,
+  fallbackMonth?: number | null,
+  fallbackDay?: number | null
+): string[] {
+  const seen = new Set<string>();
+  const items = Array.isArray(raw) ? raw : [];
+  for (const item of items) {
+    const parsed = parseSingleYearDate(item);
+    if (parsed) {
+      seen.add(`${pad2(parsed.month)}-${pad2(parsed.day)}`);
+    }
+  }
+
+  if (seen.size === 0 && fallbackMonth !== null && fallbackMonth !== undefined && fallbackDay !== null && fallbackDay !== undefined) {
+    const m = Number(fallbackMonth);
+    const d = Number(fallbackDay);
+    if (Number.isInteger(m) && m >= 1 && m <= 12 && Number.isInteger(d) && d >= 1 && d <= 31) {
+      const clamped = Math.min(d, daysInMonthUtc(2024, m));
+      seen.add(`${pad2(m)}-${pad2(clamped)}`);
+    }
+  }
+
+  return Array.from(seen).sort();
+}
+
+export function parseYearDatePairs(
+  repeatYearDates: string[],
+  fallbackMonth?: number | null,
+  fallbackDay?: number | null
+): Array<{ month: number; day: number }> {
+  const normalized = normalizeYearDates(repeatYearDates, fallbackMonth, fallbackDay);
+  return normalized.map((mmdd) => {
+    const [m, d] = mmdd.split('-').map(Number);
+    return { month: m, day: d };
+  });
+}
+
+export function formatYearDateLabel(mmdd: string): string {
+  const parsed = parseSingleYearDate(mmdd);
+  if (!parsed) return mmdd;
+  const mShort = MONTH_OPTIONS.find((m) => m.value === parsed.month)?.short || String(parsed.month);
+  return `${mShort} ${parsed.day}`;
+}
+
 export interface RecurrenceRuleInput {
   repeatFrequency?: RepeatFrequency;
   repeatWeekdays?: WeekdayCode[];
   repeatMonthDays?: number[];
   repeatYearMonth?: number | null;
   repeatYearDay?: number | null;
+  repeatYearDates?: string[];
   repeatEndCount?: number | null;
 }
 
@@ -98,6 +210,7 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
   repeatMonthDays: number[];
   repeatYearMonth: number | null;
   repeatYearDay: number | null;
+  repeatYearDates: string[];
   repeatEndCount: number | null;
 } {
   const freq: RepeatFrequency =
@@ -115,6 +228,7 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
       repeatMonthDays: [],
       repeatYearMonth: null,
       repeatYearDay: null,
+      repeatYearDates: [],
       repeatEndCount: null,
     };
   }
@@ -133,14 +247,18 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
 
   let repeatYearMonth: number | null = null;
   let repeatYearDay: number | null = null;
+  let repeatYearDates: string[] = [];
+
   if (freq === 'yearly') {
-    const m = Number(input.repeatYearMonth);
-    const d = Number(input.repeatYearDay);
-    if (Number.isInteger(m) && m >= 1 && m <= 12) {
-      repeatYearMonth = m;
-      if (Number.isInteger(d) && d >= 1 && d <= 31) {
-        repeatYearDay = d;
-      }
+    repeatYearDates = normalizeYearDates(
+      input.repeatYearDates,
+      input.repeatYearMonth,
+      input.repeatYearDay
+    );
+    if (repeatYearDates.length > 0) {
+      const [firstM, firstD] = repeatYearDates[0].split('-').map(Number);
+      repeatYearMonth = firstM;
+      repeatYearDay = firstD;
     }
   }
 
@@ -150,6 +268,7 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
     repeatMonthDays,
     repeatYearMonth,
     repeatYearDay,
+    repeatYearDates,
     repeatEndCount,
   };
 }
@@ -169,7 +288,13 @@ export function shouldSpawnNextOccurrence(todo: Pick<
 export function computeNextRepeatDate(
   todo: Pick<
     TodoItem,
-    'startDate' | 'repeatFrequency' | 'repeatWeekdays' | 'repeatMonthDays' | 'repeatYearMonth' | 'repeatYearDay'
+    | 'startDate'
+    | 'repeatFrequency'
+    | 'repeatWeekdays'
+    | 'repeatMonthDays'
+    | 'repeatYearMonth'
+    | 'repeatYearDay'
+    | 'repeatYearDates'
   >,
   fallbackBaseYmd?: string
 ): string | null {
@@ -220,18 +345,29 @@ export function computeNextRepeatDate(
   }
 
   if (todo.repeatFrequency === 'yearly') {
-    const targetMonth = todo.repeatYearMonth || base.month;
-    const targetDay = todo.repeatYearDay || base.day;
+    const pairs = parseYearDatePairs(
+      todo.repeatYearDates || [],
+      todo.repeatYearMonth,
+      todo.repeatYearDay
+    );
+    const targetPairs = pairs.length > 0 ? pairs : [{ month: base.month, day: base.day }];
+
     for (let yearOffset = 0; yearOffset <= 5; yearOffset++) {
       const year = base.year + yearOffset;
-      const maxDay = daysInMonthUtc(year, targetMonth);
-      const clampedDay = Math.min(targetDay, maxDay);
-      const candidate = new Date(Date.UTC(year, targetMonth - 1, clampedDay));
-      if (candidate.getTime() > baseUtc.getTime()) {
-        return formatYmdUtc(candidate);
+      for (const pair of targetPairs) {
+        const maxDay = daysInMonthUtc(year, pair.month);
+        const clampedDay = Math.min(pair.day, maxDay);
+        const candidate = new Date(Date.UTC(year, pair.month - 1, clampedDay));
+        if (candidate.getTime() > baseUtc.getTime()) {
+          return formatYmdUtc(candidate);
+        }
       }
     }
-    const nextYear = new Date(Date.UTC(base.year + 1, targetMonth - 1, Math.min(targetDay, daysInMonthUtc(base.year + 1, targetMonth))));
+
+    const first = targetPairs[0];
+    const nextYear = new Date(
+      Date.UTC(base.year + 1, first.month - 1, Math.min(first.day, daysInMonthUtc(base.year + 1, first.month)))
+    );
     return formatYmdUtc(nextYear);
   }
 
@@ -246,6 +382,7 @@ export function formatRepeatSummary(
     | 'repeatMonthDays'
     | 'repeatYearMonth'
     | 'repeatYearDay'
+    | 'repeatYearDates'
     | 'repeatEndCount'
     | 'repeatOccurrence'
   >
@@ -266,14 +403,20 @@ export function formatRepeatSummary(
     }
   } else if (todo.repeatFrequency === 'monthly') {
     if (todo.repeatMonthDays.length > 0) {
-      detail = `Repeats monthly (day ${todo.repeatMonthDays.join(', ')})`;
+      const unit = todo.repeatMonthDays.length === 1 ? 'day' : 'days';
+      detail = `Repeats monthly (${unit} ${todo.repeatMonthDays.join(', ')})`;
     } else {
       detail = 'Repeats monthly';
     }
   } else if (todo.repeatFrequency === 'yearly') {
-    if (todo.repeatYearMonth && todo.repeatYearDay) {
-      const mShort = MONTH_OPTIONS.find((m) => m.value === todo.repeatYearMonth)?.short || String(todo.repeatYearMonth);
-      detail = `Repeats yearly (${mShort} ${todo.repeatYearDay})`;
+    const yearDates = normalizeYearDates(
+      todo.repeatYearDates || [],
+      todo.repeatYearMonth,
+      todo.repeatYearDay
+    );
+    if (yearDates.length > 0) {
+      const labels = yearDates.map(formatYearDateLabel);
+      detail = `Repeats yearly (${labels.join(', ')})`;
     } else {
       detail = 'Repeats yearly';
     }

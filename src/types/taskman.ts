@@ -55,6 +55,7 @@ export interface TodoItem {
   repeatMonthDays: number[];
   repeatYearMonth: number | null;
   repeatYearDay: number | null;
+  repeatYearDates: string[];
   repeatEndCount: number | null;
   repeatOccurrence: number;
   repeatSpawned: boolean;

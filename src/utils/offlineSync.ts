@@ -61,6 +61,7 @@ export type OfflineOperation =
         repeatMonthDays: number[];
         repeatYearMonth: number | null;
         repeatYearDay: number | null;
+        repeatYearDates: string[];
         repeatEndCount: number | null;
       };
     }
@@ -82,6 +83,7 @@ export type OfflineOperation =
         repeatMonthDays?: number[];
         repeatYearMonth?: number | null;
         repeatYearDay?: number | null;
+        repeatYearDates?: string[];
         repeatEndCount?: number | null;
       };
     }

@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Repeat, X } from 'lucide-react';
+import { Plus, Repeat, X } from 'lucide-react';
 import type { DurationUnit, RepeatFrequency, TodoItem, TodoTreeNode, WeekdayCode } from '../types/taskman.ts';
-import { daysInMonthUtc, MONTH_OPTIONS, WEEKDAY_OPTIONS } from '../utils/recurrence.ts';
+import {
+  daysInMonthUtc,
+  formatYearDateLabel,
+  MONTH_OPTIONS,
+  normalizeYearDates,
+  parseMonthDaysInput,
+  WEEKDAY_OPTIONS,
+} from '../utils/recurrence.ts';
 import { flattenTodoTreeOptions } from '../utils/taskTree.ts';
 
 export interface TaskSavePayload {
@@ -17,6 +24,7 @@ export interface TaskSavePayload {
   repeatMonthDays: number[];
   repeatYearMonth: number | null;
   repeatYearDay: number | null;
+  repeatYearDates: string[];
   repeatEndCount: number | null;
 }
 
@@ -33,16 +41,29 @@ function deriveDefaultFromStartDate(startDate: string): {
   weekday: WeekdayCode;
   monthDay: number;
   month: number;
+  mmdd: string;
 } {
   if (/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
     const [y, m, d] = startDate.split('-').map(Number);
     const dt = new Date(Date.UTC(y, m - 1, d));
     const wd = WEEKDAY_OPTIONS.find((w) => w.dayIndex === dt.getUTCDay())?.code || 'MO';
-    return { weekday: wd, monthDay: d, month: m };
+    return {
+      weekday: wd,
+      monthDay: d,
+      month: m,
+      mmdd: `${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+    };
   }
   const now = new Date();
   const wd = WEEKDAY_OPTIONS.find((w) => w.dayIndex === now.getDay())?.code || 'MO';
-  return { weekday: wd, monthDay: now.getDate(), month: now.getMonth() + 1 };
+  const m = now.getMonth() + 1;
+  const d = now.getDate();
+  return {
+    weekday: wd,
+    monthDay: d,
+    month: m,
+    mmdd: `${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+  };
 }
 
 export const TaskModal: React.FC<TaskModalProps> = ({
@@ -64,8 +85,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [repeatFrequency, setRepeatFrequency] = useState<RepeatFrequency>('none');
   const [repeatWeekdays, setRepeatWeekdays] = useState<WeekdayCode[]>([]);
   const [repeatMonthDays, setRepeatMonthDays] = useState<number[]>([]);
+  const [monthlyDaysInput, setMonthlyDaysInput] = useState<string>('');
   const [repeatYearMonth, setRepeatYearMonth] = useState<number>(1);
   const [repeatYearDay, setRepeatYearDay] = useState<number>(1);
+  const [repeatYearDates, setRepeatYearDates] = useState<string[]>([]);
   const [repeatEndMode, setRepeatEndMode] = useState<'forever' | 'count'>('forever');
   const [repeatEndCountInput, setRepeatEndCountInput] = useState<string>('5');
 
@@ -77,6 +100,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     setError(null);
     if (editingTodo) {
       const defaults = deriveDefaultFromStartDate(editingTodo.startDate || '');
+      const monthDays = editingTodo.repeatMonthDays || [];
+      const yearDates = normalizeYearDates(
+        editingTodo.repeatYearDates || [],
+        editingTodo.repeatYearMonth,
+        editingTodo.repeatYearDay
+      );
       setTitle(editingTodo.title);
       setNotes(editingTodo.notes || '');
       setParentId(editingTodo.parentId || '');
@@ -86,7 +115,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setDurationUnit(editingTodo.durationUnit || 'hours');
       setRepeatFrequency(editingTodo.repeatFrequency || 'none');
       setRepeatWeekdays(editingTodo.repeatWeekdays || []);
-      setRepeatMonthDays(editingTodo.repeatMonthDays || []);
+      setRepeatMonthDays(monthDays);
+      setMonthlyDaysInput(monthDays.join(', '));
+      setRepeatYearDates(yearDates);
       setRepeatYearMonth(editingTodo.repeatYearMonth || defaults.month);
       setRepeatYearDay(editingTodo.repeatYearDay || defaults.monthDay);
       setRepeatEndMode(editingTodo.repeatEndCount !== null ? 'count' : 'forever');
@@ -105,6 +136,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setRepeatFrequency('none');
       setRepeatWeekdays([]);
       setRepeatMonthDays([]);
+      setMonthlyDaysInput('');
+      setRepeatYearDates([]);
       setRepeatYearMonth(defaults.month);
       setRepeatYearDay(defaults.monthDay);
       setRepeatEndMode('forever');
@@ -122,8 +155,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     if (nextFreq === 'weekly' && repeatWeekdays.length === 0) {
       setRepeatWeekdays([defaults.weekday]);
     } else if (nextFreq === 'monthly' && repeatMonthDays.length === 0) {
-      setRepeatMonthDays([defaults.monthDay]);
+      const initial = [defaults.monthDay];
+      setRepeatMonthDays(initial);
+      setMonthlyDaysInput(initial.join(', '));
     } else if (nextFreq === 'yearly') {
+      if (repeatYearDates.length === 0) {
+        setRepeatYearDates([defaults.mmdd]);
+      }
       if (!editingTodo?.repeatYearMonth) setRepeatYearMonth(defaults.month);
       if (!editingTodo?.repeatYearDay) setRepeatYearDay(defaults.monthDay);
     }
@@ -136,12 +174,37 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   };
 
   const toggleMonthDay = (day: number) => {
-    setRepeatMonthDays((prev) =>
-      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day].sort((a, b) => a - b)
-    );
+    setRepeatMonthDays((prev) => {
+      const next = prev.includes(day)
+        ? prev.filter((d) => d !== day)
+        : [...prev, day].sort((a, b) => a - b);
+      setMonthlyDaysInput(next.join(', '));
+      return next;
+    });
+  };
+
+  const handleMonthlyDaysInputChange = (val: string) => {
+    setMonthlyDaysInput(val);
+    setRepeatMonthDays(parseMonthDaysInput(val));
+  };
+
+  const handleMonthlyDaysInputBlur = () => {
+    const parsed = parseMonthDaysInput(monthlyDaysInput);
+    setRepeatMonthDays(parsed);
+    setMonthlyDaysInput(parsed.join(', '));
   };
 
   const maxDayForSelectedYearMonth = daysInMonthUtc(2024, repeatYearMonth || 1);
+
+  const handleAddYearDate = () => {
+    const clampedDay = Math.max(1, Math.min(maxDayForSelectedYearMonth, repeatYearDay || 1));
+    const mmdd = `${String(repeatYearMonth).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+    setRepeatYearDates((prev) => normalizeYearDates([...prev, mmdd]));
+  };
+
+  const handleRemoveYearDate = (mmdd: string) => {
+    setRepeatYearDates((prev) => prev.filter((d) => d !== mmdd));
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -166,16 +229,19 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
 
     if (repeatFrequency === 'monthly' && repeatMonthDays.length === 0) {
-      setError('Select at least one day of the month for a monthly repeating task.');
+      setError('Select or enter at least one day of the month for a monthly repeating task.');
       return;
     }
 
-    if (repeatFrequency === 'yearly') {
-      if (repeatYearDay < 1 || repeatYearDay > maxDayForSelectedYearMonth) {
-        setError(`Day of month must be between 1 and ${maxDayForSelectedYearMonth}.`);
-        return;
-      }
+    if (repeatFrequency === 'yearly' && repeatYearDates.length === 0) {
+      setError('Add at least one date for a yearly repeating task.');
+      return;
     }
+
+    const normalizedYearDates = repeatFrequency === 'yearly' ? normalizeYearDates(repeatYearDates) : [];
+    const firstYearPair = normalizedYearDates[0]
+      ? normalizedYearDates[0].split('-').map(Number)
+      : null;
 
     setBusy(true);
     setError(null);
@@ -192,8 +258,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         repeatFrequency,
         repeatWeekdays: repeatFrequency === 'weekly' ? repeatWeekdays : [],
         repeatMonthDays: repeatFrequency === 'monthly' ? repeatMonthDays : [],
-        repeatYearMonth: repeatFrequency === 'yearly' ? repeatYearMonth : null,
-        repeatYearDay: repeatFrequency === 'yearly' ? repeatYearDay : null,
+        repeatYearMonth: firstYearPair ? firstYearPair[0] : null,
+        repeatYearDay: firstYearPair ? firstYearPair[1] : null,
+        repeatYearDates: normalizedYearDates,
         repeatEndCount: repeatFrequency !== 'none' ? parsedEndCount : null,
       });
       onClose();
@@ -355,7 +422,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               <option value="daily">Daily</option>
               <option value="weekly">Weekly (select days of week)</option>
               <option value="monthly">Monthly (select days of month)</option>
-              <option value="yearly">Yearly (select day in the year)</option>
+              <option value="yearly">Yearly (select dates in the year)</option>
             </select>
 
             {repeatFrequency === 'weekly' && (
@@ -385,8 +452,45 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             )}
 
             {repeatFrequency === 'monthly' && (
-              <div>
-                <p className="text-xs font-semibold text-slate-700 mb-2">Days of the month</p>
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-slate-700">
+                    Days of the month
+                    {repeatMonthDays.length > 0 && (
+                      <span className="ml-1.5 font-mono font-normal text-slate-500 tabular-nums">
+                        ({repeatMonthDays.length} selected)
+                      </span>
+                    )}
+                  </p>
+                  {repeatMonthDays.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRepeatMonthDays([]);
+                        setMonthlyDaysInput('');
+                      }}
+                      className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <label htmlFor="task-repeat-month-days-input" className="sr-only">
+                    Enter day numbers separated by commas
+                  </label>
+                  <input
+                    id="task-repeat-month-days-input"
+                    type="text"
+                    value={monthlyDaysInput}
+                    onChange={(e) => handleMonthlyDaysInputChange(e.target.value)}
+                    onBlur={handleMonthlyDaysInputBlur}
+                    placeholder="Type day numbers, e.g. 1, 15, 28"
+                    className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-mono tabular-nums text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+
                 <div className="grid grid-cols-7 gap-1.5">
                   {Array.from({ length: 31 }, (_, i) => i + 1).map((day) => {
                     const active = repeatMonthDays.includes(day);
@@ -407,51 +511,109 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     );
                   })}
                 </div>
-                <p className="mt-1.5 text-[11px] text-slate-500">
-                  Shorter months use the last available day when a higher date is selected.
+                <p className="text-[11px] text-slate-500">
+                  Select multiple day numbers above or type them separated by commas. Shorter months use the last available day.
                 </p>
               </div>
             )}
 
             {repeatFrequency === 'yearly' && (
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="task-repeat-year-month" className="block text-xs font-semibold text-slate-700">
-                    Month
-                  </label>
-                  <select
-                    id="task-repeat-year-month"
-                    value={repeatYearMonth}
-                    onChange={(e) => {
-                      const nextMonth = Number(e.target.value);
-                      setRepeatYearMonth(nextMonth);
-                      const maxD = daysInMonthUtc(2024, nextMonth);
-                      if (repeatYearDay > maxD) setRepeatYearDay(maxD);
-                    }}
-                    className="mt-1.5 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  >
-                    {MONTH_OPTIONS.map((m) => (
-                      <option key={m.value} value={m.value}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-slate-700">
+                    Dates in the year
+                    {repeatYearDates.length > 0 && (
+                      <span className="ml-1.5 font-mono font-normal text-slate-500 tabular-nums">
+                        ({repeatYearDates.length} selected)
+                      </span>
+                    )}
+                  </p>
+                  {repeatYearDates.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setRepeatYearDates([])}
+                      className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                    >
+                      Clear all
+                    </button>
+                  )}
                 </div>
 
-                <div>
-                  <label htmlFor="task-repeat-year-day" className="block text-xs font-semibold text-slate-700">
-                    Day of month
-                  </label>
-                  <input
-                    id="task-repeat-year-day"
-                    type="number"
-                    min={1}
-                    max={maxDayForSelectedYearMonth}
-                    value={repeatYearDay}
-                    onChange={(e) => setRepeatYearDay(Math.max(1, Math.min(31, Number(e.target.value) || 1)))}
-                    className="mt-1.5 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
+                <div className="grid grid-cols-[1fr_5.5rem_auto] gap-2 items-end">
+                  <div>
+                    <label htmlFor="task-repeat-year-month" className="block text-[11px] font-semibold text-slate-600">
+                      Month
+                    </label>
+                    <select
+                      id="task-repeat-year-month"
+                      value={repeatYearMonth}
+                      onChange={(e) => {
+                        const nextMonth = Number(e.target.value);
+                        setRepeatYearMonth(nextMonth);
+                        const maxD = daysInMonthUtc(2024, nextMonth);
+                        if (repeatYearDay > maxD) setRepeatYearDay(maxD);
+                      }}
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    >
+                      {MONTH_OPTIONS.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="task-repeat-year-day" className="block text-[11px] font-semibold text-slate-600">
+                      Day
+                    </label>
+                    <input
+                      id="task-repeat-year-day"
+                      type="number"
+                      min={1}
+                      max={maxDayForSelectedYearMonth}
+                      value={repeatYearDay}
+                      onChange={(e) => setRepeatYearDay(Math.max(1, Math.min(31, Number(e.target.value) || 1)))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddYearDate();
+                        }
+                      }}
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleAddYearDate}
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add</span>
+                  </button>
                 </div>
+
+                {repeatYearDates.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {repeatYearDates.map((mmdd) => (
+                      <button
+                        key={mmdd}
+                        type="button"
+                        onClick={() => handleRemoveYearDate(mmdd)}
+                        aria-label={`Remove ${formatYearDateLabel(mmdd)}`}
+                        className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:border-red-200 hover:bg-red-50 hover:text-red-700 transition-colors tabular-nums"
+                      >
+                        <span>{formatYearDateLabel(mmdd)}</span>
+                        <X className="h-3.5 w-3.5 text-slate-400" />
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-amber-700">
+                    Pick a month and day above and click Add to schedule one or more yearly dates.
+                  </p>
+                )}
               </div>
             )}
 

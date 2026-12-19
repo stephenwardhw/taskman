@@ -1,19 +1,63 @@
 import type { TaskList, TodoItem, TodoTreeNode, UserPublic } from '../src/types/taskman.ts';
-import { formatRepeatSummary } from '../src/utils/recurrence.ts';
+import { computeNextRepeatDate, formatRepeatSummary, parseYearDatePairs } from '../src/utils/recurrence.ts';
 import { buildTodoTree } from '../src/utils/taskTree.ts';
 
-function buildIcsRrule(todo: TodoItem): string | null {
+function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): string[] {
   if (!todo.startDate || todo.repeatFrequency === 'none' || todo.repeatSpawned) {
-    return null;
+    return [];
   }
 
   let remainingCount: number | null = null;
   if (todo.repeatEndCount !== null) {
     remainingCount = todo.repeatEndCount - todo.repeatOccurrence + 1;
     if (remainingCount <= 1 && todo.completed) {
-      return null;
+      return [];
     }
     remainingCount = Math.max(1, remainingCount);
+  }
+
+  if (todo.repeatFrequency === 'yearly') {
+    const pairs = parseYearDatePairs(
+      todo.repeatYearDates || [],
+      todo.repeatYearMonth,
+      todo.repeatYearDay
+    );
+    if (pairs.length > 1) {
+      const uniqueMonths = Array.from(new Set(pairs.map((p) => p.month))).sort((a, b) => a - b);
+      const uniqueDays = Array.from(new Set(pairs.map((p) => p.day))).sort((a, b) => a - b);
+
+      // Single month or single day can be represented accurately via BYMONTH + BYMONTHDAY
+      if (uniqueMonths.length === 1 || uniqueDays.length === 1) {
+        const parts = [
+          'FREQ=YEARLY',
+          `BYMONTH=${uniqueMonths.join(',')}`,
+          `BYMONTHDAY=${uniqueDays.join(',')}`,
+        ];
+        if (remainingCount !== null) {
+          parts.push(`COUNT=${remainingCount}`);
+        }
+        return [`RRULE:${parts.join(';')}`];
+      }
+
+      // Mixed months & days would create a Cartesian product in RRULE; emit exact RDATE occurrences instead
+      const maxFuture = remainingCount !== null ? Math.min(25, remainingCount - 1) : 25;
+      if (maxFuture <= 0) return [];
+      const rdates: string[] = [];
+      let cursor = todo.startDate;
+      for (let i = 0; i < maxFuture; i++) {
+        const nextYmd = computeNextRepeatDate({ ...todo, startDate: cursor });
+        if (!nextYmd || nextYmd <= cursor) break;
+        const compact = nextYmd.replace(/-/g, '');
+        rdates.push(timeSuffix ? `${compact}T${timeSuffix}` : compact);
+        cursor = nextYmd;
+      }
+      if (rdates.length === 0) return [];
+      return [
+        timeSuffix
+          ? `RDATE:${rdates.join(',')}`
+          : `RDATE;VALUE=DATE:${rdates.join(',')}`,
+      ];
+    }
   }
 
   const parts: string[] = [`FREQ=${todo.repeatFrequency.toUpperCase()}`];
@@ -22,14 +66,21 @@ function buildIcsRrule(todo: TodoItem): string | null {
   } else if (todo.repeatFrequency === 'monthly' && todo.repeatMonthDays.length > 0) {
     parts.push(`BYMONTHDAY=${todo.repeatMonthDays.join(',')}`);
   } else if (todo.repeatFrequency === 'yearly') {
-    if (todo.repeatYearMonth) parts.push(`BYMONTH=${todo.repeatYearMonth}`);
-    if (todo.repeatYearDay) parts.push(`BYMONTHDAY=${todo.repeatYearDay}`);
+    const pairs = parseYearDatePairs(
+      todo.repeatYearDates || [],
+      todo.repeatYearMonth,
+      todo.repeatYearDay
+    );
+    if (pairs[0]) {
+      parts.push(`BYMONTH=${pairs[0].month}`);
+      parts.push(`BYMONTHDAY=${pairs[0].day}`);
+    }
   }
 
   if (remainingCount !== null) {
     parts.push(`COUNT=${remainingCount}`);
   }
-  return parts.join(';');
+  return [`RRULE:${parts.join(';')}`];
 }
 
 function escapeIcsText(value: string): string {
@@ -150,11 +201,11 @@ export function buildUserIcsFeed(
     const updatedIso = todo.updatedAt || todo.createdAt;
     const stamp = formatUtcStamp(updatedIso);
     const sequence = computeSequence(updatedIso);
-    const rrule = buildIcsRrule(todo);
 
     let dtStartLine = '';
     let dtEndLine = '';
     let dueLine = '';
+    let timeSuffix: string | null = null;
 
     if (todo.startTime) {
       const [y, m, d] = todo.startDate.split('-').map(Number);
@@ -167,7 +218,9 @@ export function buildUserIcsFeed(
             : todo.durationValue
           : 1;
       const endDt = new Date(startDt.getTime() + hours * 3600 * 1000);
-      dtStartLine = `DTSTART:${formatLocalDateTime(startDt)}`;
+      const formattedStart = formatLocalDateTime(startDt);
+      timeSuffix = formattedStart.slice(9);
+      dtStartLine = `DTSTART:${formattedStart}`;
       dtEndLine = `DTEND:${formatLocalDateTime(endDt)}`;
       dueLine = `DUE:${formatLocalDateTime(endDt)}`;
     } else {
@@ -181,6 +234,8 @@ export function buildUserIcsFeed(
       dtEndLine = `DTEND;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`;
       dueLine = `DUE;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`;
     }
+
+    const recurrenceLines = buildIcsRecurrenceLines(todo, timeSuffix);
 
     const descParts: string[] = [
       `List: ${listTitle}`,
@@ -220,8 +275,8 @@ export function buildUserIcsFeed(
     lines.push(`SEQUENCE:${sequence}`);
     lines.push(dtStartLine);
     lines.push(dtEndLine);
-    if (rrule) {
-      lines.push(`RRULE:${rrule}`);
+    for (const rLine of recurrenceLines) {
+      lines.push(rLine);
     }
     lines.push(`SUMMARY:${escapeIcsText(`${todo.completed ? '[Done] ' : ''}${todo.title}`)}`);
     lines.push(`DESCRIPTION:${escapedDesc}`);
@@ -238,8 +293,8 @@ export function buildUserIcsFeed(
     lines.push(`SEQUENCE:${sequence}`);
     lines.push(dtStartLine);
     lines.push(dueLine);
-    if (rrule) {
-      lines.push(`RRULE:${rrule}`);
+    for (const rLine of recurrenceLines) {
+      lines.push(rLine);
     }
     lines.push(`SUMMARY:${escapeIcsText(todo.title)}`);
     lines.push(`DESCRIPTION:${escapedDesc}`);

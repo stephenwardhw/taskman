@@ -19,6 +19,7 @@ import {
   normalizeMonthDays,
   normalizeRecurrenceRule,
   normalizeWeekdays,
+  normalizeYearDates,
   shouldSpawnNextOccurrence,
 } from '../src/utils/recurrence.ts';
 import { generateToken, hashPassword } from './security.ts';
@@ -85,6 +86,7 @@ export interface CreateTodoInput {
   repeatMonthDays?: number[];
   repeatYearMonth?: number | null;
   repeatYearDay?: number | null;
+  repeatYearDates?: string[];
   repeatEndCount?: number | null;
   repeatOccurrence?: number;
   repeatSpawned?: boolean;
@@ -105,6 +107,7 @@ export interface UpdateTodoInput {
   repeatMonthDays?: number[];
   repeatYearMonth?: number | null;
   repeatYearDay?: number | null;
+  repeatYearDates?: string[];
   repeatEndCount?: number | null;
   sortOrder?: number;
 }
@@ -333,6 +336,7 @@ class MySqlStore implements DatabaseStore {
         repeat_month_days VARCHAR(128) NULL,
         repeat_year_month TINYINT NULL,
         repeat_year_day TINYINT NULL,
+        repeat_year_dates TEXT NULL,
         repeat_end_count INT NULL,
         repeat_occurrence INT NOT NULL DEFAULT 1,
         repeat_spawned TINYINT(1) NOT NULL DEFAULT 0,
@@ -380,8 +384,12 @@ class MySqlStore implements DatabaseStore {
         ddl: 'ALTER TABLE todos ADD COLUMN repeat_year_day TINYINT NULL AFTER repeat_year_month',
       },
       {
+        col: 'repeat_year_dates',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_year_dates TEXT NULL AFTER repeat_year_day',
+      },
+      {
         col: 'repeat_end_count',
-        ddl: 'ALTER TABLE todos ADD COLUMN repeat_end_count INT NULL AFTER repeat_year_day',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_end_count INT NULL AFTER repeat_year_dates',
       },
       {
         col: 'repeat_occurrence',
@@ -737,6 +745,19 @@ class MySqlStore implements DatabaseStore {
       rawFreq === 'daily' || rawFreq === 'weekly' || rawFreq === 'monthly' || rawFreq === 'yearly'
         ? rawFreq
         : 'none';
+    const rawYearMonth =
+      row.repeat_year_month !== null && row.repeat_year_month !== undefined ? Number(row.repeat_year_month) : null;
+    const rawYearDay =
+      row.repeat_year_day !== null && row.repeat_year_day !== undefined ? Number(row.repeat_year_day) : null;
+    const repeatYearDates = normalizeYearDates(
+      this.parseJsonArray(row.repeat_year_dates),
+      rawYearMonth,
+      rawYearDay
+    );
+    const repeatYearMonth =
+      rawYearMonth ?? (repeatYearDates[0] ? Number(repeatYearDates[0].split('-')[0]) : null);
+    const repeatYearDay =
+      rawYearDay ?? (repeatYearDates[0] ? Number(repeatYearDates[0].split('-')[1]) : null);
     return {
       id: String(row.id),
       listId: String(row.list_id),
@@ -750,8 +771,9 @@ class MySqlStore implements DatabaseStore {
       repeatFrequency,
       repeatWeekdays: normalizeWeekdays(this.parseJsonArray(row.repeat_weekdays)),
       repeatMonthDays: normalizeMonthDays(this.parseJsonArray(row.repeat_month_days)),
-      repeatYearMonth: row.repeat_year_month !== null && row.repeat_year_month !== undefined ? Number(row.repeat_year_month) : null,
-      repeatYearDay: row.repeat_year_day !== null && row.repeat_year_day !== undefined ? Number(row.repeat_year_day) : null,
+      repeatYearMonth,
+      repeatYearDay,
+      repeatYearDates,
       repeatEndCount: row.repeat_end_count !== null && row.repeat_end_count !== undefined ? Number(row.repeat_end_count) : null,
       repeatOccurrence: row.repeat_occurrence !== null && row.repeat_occurrence !== undefined ? Math.max(1, Number(row.repeat_occurrence)) : 1,
       repeatSpawned: Boolean(row.repeat_spawned),
@@ -801,6 +823,7 @@ class MySqlStore implements DatabaseStore {
       repeatMonthDays: input.repeatMonthDays,
       repeatYearMonth: input.repeatYearMonth,
       repeatYearDay: input.repeatYearDay,
+      repeatYearDates: input.repeatYearDates,
       repeatEndCount: input.repeatEndCount,
     });
     const repeatOccurrence =
@@ -814,10 +837,10 @@ class MySqlStore implements DatabaseStore {
         id, list_id, parent_id, title, notes, start_date, start_time,
         duration_value, duration_unit,
         repeat_frequency, repeat_weekdays, repeat_month_days, repeat_year_month,
-        repeat_year_day, repeat_end_count, repeat_occurrence, repeat_spawned,
+        repeat_year_day, repeat_year_dates, repeat_end_count, repeat_occurrence, repeat_spawned,
         completed, completed_by_user_id, completed_by_name,
         completed_at, created_by_user_id, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
       [
         id,
         input.listId,
@@ -833,6 +856,7 @@ class MySqlStore implements DatabaseStore {
         rec.repeatMonthDays.length ? JSON.stringify(rec.repeatMonthDays) : null,
         rec.repeatYearMonth,
         rec.repeatYearDay,
+        rec.repeatYearDates.length ? JSON.stringify(rec.repeatYearDates) : null,
         rec.repeatEndCount,
         repeatOccurrence,
         repeatSpawned,
@@ -878,14 +902,23 @@ class MySqlStore implements DatabaseStore {
       sets.push('duration_unit = ?');
       params.push(input.durationUnit);
     }
-    if (input.repeatFrequency !== undefined) {
+    if (
+      input.repeatFrequency !== undefined ||
+      input.repeatWeekdays !== undefined ||
+      input.repeatMonthDays !== undefined ||
+      input.repeatYearMonth !== undefined ||
+      input.repeatYearDay !== undefined ||
+      input.repeatYearDates !== undefined ||
+      input.repeatEndCount !== undefined
+    ) {
       const existing = await this.getTodoById(todoId);
       const rec = normalizeRecurrenceRule({
-        repeatFrequency: input.repeatFrequency,
+        repeatFrequency: input.repeatFrequency !== undefined ? input.repeatFrequency : existing?.repeatFrequency,
         repeatWeekdays: input.repeatWeekdays !== undefined ? input.repeatWeekdays : existing?.repeatWeekdays,
         repeatMonthDays: input.repeatMonthDays !== undefined ? input.repeatMonthDays : existing?.repeatMonthDays,
         repeatYearMonth: input.repeatYearMonth !== undefined ? input.repeatYearMonth : existing?.repeatYearMonth,
         repeatYearDay: input.repeatYearDay !== undefined ? input.repeatYearDay : existing?.repeatYearDay,
+        repeatYearDates: input.repeatYearDates !== undefined ? input.repeatYearDates : existing?.repeatYearDates,
         repeatEndCount: input.repeatEndCount !== undefined ? input.repeatEndCount : existing?.repeatEndCount,
       });
       sets.push('repeat_frequency = ?');
@@ -898,6 +931,8 @@ class MySqlStore implements DatabaseStore {
       params.push(rec.repeatYearMonth);
       sets.push('repeat_year_day = ?');
       params.push(rec.repeatYearDay);
+      sets.push('repeat_year_dates = ?');
+      params.push(rec.repeatYearDates.length ? JSON.stringify(rec.repeatYearDates) : null);
       sets.push('repeat_end_count = ?');
       params.push(rec.repeatEndCount);
     }
@@ -951,6 +986,7 @@ class MySqlStore implements DatabaseStore {
           repeatMonthDays: existing.repeatMonthDays,
           repeatYearMonth: existing.repeatYearMonth,
           repeatYearDay: existing.repeatYearDay,
+          repeatYearDates: existing.repeatYearDates,
           repeatEndCount: existing.repeatEndCount,
           repeatOccurrence: existing.repeatOccurrence + 1,
           repeatSpawned: false,
@@ -1350,13 +1386,19 @@ class LocalFileStore implements DatabaseStore {
       rawFreq === 'daily' || rawFreq === 'weekly' || rawFreq === 'monthly' || rawFreq === 'yearly'
         ? rawFreq
         : 'none';
+    const repeatYearDates = normalizeYearDates(t.repeatYearDates, t.repeatYearMonth, t.repeatYearDay);
+    const repeatYearMonth =
+      t.repeatYearMonth ?? (repeatYearDates[0] ? Number(repeatYearDates[0].split('-')[0]) : null);
+    const repeatYearDay =
+      t.repeatYearDay ?? (repeatYearDates[0] ? Number(repeatYearDates[0].split('-')[1]) : null);
     return {
       ...t,
       repeatFrequency,
       repeatWeekdays: normalizeWeekdays(t.repeatWeekdays),
       repeatMonthDays: normalizeMonthDays(t.repeatMonthDays),
-      repeatYearMonth: t.repeatYearMonth ?? null,
-      repeatYearDay: t.repeatYearDay ?? null,
+      repeatYearMonth,
+      repeatYearDay,
+      repeatYearDates,
       repeatEndCount: t.repeatEndCount ?? null,
       repeatOccurrence: t.repeatOccurrence && t.repeatOccurrence >= 1 ? t.repeatOccurrence : 1,
       repeatSpawned: Boolean(t.repeatSpawned),
@@ -1389,6 +1431,7 @@ class LocalFileStore implements DatabaseStore {
       repeatMonthDays: input.repeatMonthDays,
       repeatYearMonth: input.repeatYearMonth,
       repeatYearDay: input.repeatYearDay,
+      repeatYearDates: input.repeatYearDates,
       repeatEndCount: input.repeatEndCount,
     });
     const item: TodoItem = {
@@ -1406,6 +1449,7 @@ class LocalFileStore implements DatabaseStore {
       repeatMonthDays: rec.repeatMonthDays,
       repeatYearMonth: rec.repeatYearMonth,
       repeatYearDay: rec.repeatYearDay,
+      repeatYearDates: rec.repeatYearDates,
       repeatEndCount: rec.repeatEndCount,
       repeatOccurrence: input.repeatOccurrence && input.repeatOccurrence >= 1 ? input.repeatOccurrence : 1,
       repeatSpawned: Boolean(input.repeatSpawned),
@@ -1434,13 +1478,22 @@ class LocalFileStore implements DatabaseStore {
     if (input.startTime !== undefined) t.startTime = input.startTime;
     if (input.durationValue !== undefined) t.durationValue = input.durationValue;
     if (input.durationUnit !== undefined) t.durationUnit = input.durationUnit;
-    if (input.repeatFrequency !== undefined) {
+    if (
+      input.repeatFrequency !== undefined ||
+      input.repeatWeekdays !== undefined ||
+      input.repeatMonthDays !== undefined ||
+      input.repeatYearMonth !== undefined ||
+      input.repeatYearDay !== undefined ||
+      input.repeatYearDates !== undefined ||
+      input.repeatEndCount !== undefined
+    ) {
       const rec = normalizeRecurrenceRule({
-        repeatFrequency: input.repeatFrequency,
+        repeatFrequency: input.repeatFrequency !== undefined ? input.repeatFrequency : t.repeatFrequency,
         repeatWeekdays: input.repeatWeekdays !== undefined ? input.repeatWeekdays : t.repeatWeekdays,
         repeatMonthDays: input.repeatMonthDays !== undefined ? input.repeatMonthDays : t.repeatMonthDays,
         repeatYearMonth: input.repeatYearMonth !== undefined ? input.repeatYearMonth : t.repeatYearMonth,
         repeatYearDay: input.repeatYearDay !== undefined ? input.repeatYearDay : t.repeatYearDay,
+        repeatYearDates: input.repeatYearDates !== undefined ? input.repeatYearDates : t.repeatYearDates,
         repeatEndCount: input.repeatEndCount !== undefined ? input.repeatEndCount : t.repeatEndCount,
       });
       t.repeatFrequency = rec.repeatFrequency;
@@ -1448,6 +1501,7 @@ class LocalFileStore implements DatabaseStore {
       t.repeatMonthDays = rec.repeatMonthDays;
       t.repeatYearMonth = rec.repeatYearMonth;
       t.repeatYearDay = rec.repeatYearDay;
+      t.repeatYearDates = rec.repeatYearDates;
       t.repeatEndCount = rec.repeatEndCount;
     }
     if (input.sortOrder !== undefined) t.sortOrder = input.sortOrder;
@@ -1495,6 +1549,7 @@ class LocalFileStore implements DatabaseStore {
           repeatMonthDays: normalized.repeatMonthDays,
           repeatYearMonth: normalized.repeatYearMonth,
           repeatYearDay: normalized.repeatYearDay,
+          repeatYearDates: normalized.repeatYearDates,
           repeatEndCount: normalized.repeatEndCount,
           repeatOccurrence: normalized.repeatOccurrence + 1,
           repeatSpawned: false,
