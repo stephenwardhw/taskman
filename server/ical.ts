@@ -1,5 +1,6 @@
-import type { TaskList, TodoItem, UserPublic } from '../src/types/taskman.ts';
+import type { TaskList, TodoItem, TodoTreeNode, UserPublic } from '../src/types/taskman.ts';
 import { formatRepeatSummary } from '../src/utils/recurrence.ts';
+import { buildTodoTree } from '../src/utils/taskTree.ts';
 
 function buildIcsRrule(todo: TodoItem): string | null {
   if (!todo.startDate || todo.repeatFrequency === 'none' || todo.repeatSpawned) {
@@ -93,6 +94,22 @@ function formatUtcStamp(iso: string): string {
   return `${y}${m}${d}T${hh}${mm}${ss}Z`;
 }
 
+function computeSequence(iso: string): number {
+  const ms = new Date(iso).getTime();
+  if (Number.isNaN(ms)) return 0;
+  const epoch2026 = Date.UTC(2026, 0, 1);
+  return Math.max(0, Math.floor((ms - epoch2026) / 1000));
+}
+
+function flattenTreeNodes(nodes: TodoTreeNode[], out: Map<string, TodoTreeNode>): void {
+  for (const node of nodes) {
+    out.set(node.id, node);
+    if (node.children.length > 0) {
+      flattenTreeNodes(node.children, out);
+    }
+  }
+}
+
 export function buildUserIcsFeed(
   user: UserPublic,
   lists: TaskList[],
@@ -100,6 +117,8 @@ export function buildUserIcsFeed(
 ): string {
   const listById = new Map(lists.map((l) => [l.id, l]));
   const todoById = new Map(todos.map((t) => [t.id, t]));
+  const treeNodeById = new Map<string, TodoTreeNode>();
+  flattenTreeNodes(buildTodoTree(todos), treeNodeById);
 
   const buildPath = (todo: TodoItem): string => {
     const names: string[] = [];
@@ -126,10 +145,16 @@ export function buildUserIcsFeed(
     if (!todo.startDate) continue;
     const list = listById.get(todo.listId);
     const listTitle = list ? list.title : 'Tasks';
+    const treeNode = treeNodeById.get(todo.id);
+    const percentComplete = todo.completed ? 100 : treeNode ? treeNode.percentComplete : 0;
+    const updatedIso = todo.updatedAt || todo.createdAt;
+    const stamp = formatUtcStamp(updatedIso);
+    const sequence = computeSequence(updatedIso);
+    const rrule = buildIcsRrule(todo);
 
-    lines.push('BEGIN:VEVENT');
-    lines.push(`UID:${todo.id}@taskman.local`);
-    lines.push(`DTSTAMP:${formatUtcStamp(todo.updatedAt || todo.createdAt)}`);
+    let dtStartLine = '';
+    let dtEndLine = '';
+    let dueLine = '';
 
     if (todo.startTime) {
       const [y, m, d] = todo.startDate.split('-').map(Number);
@@ -142,8 +167,9 @@ export function buildUserIcsFeed(
             : todo.durationValue
           : 1;
       const endDt = new Date(startDt.getTime() + hours * 3600 * 1000);
-      lines.push(`DTSTART:${formatLocalDateTime(startDt)}`);
-      lines.push(`DTEND:${formatLocalDateTime(endDt)}`);
+      dtStartLine = `DTSTART:${formatLocalDateTime(startDt)}`;
+      dtEndLine = `DTEND:${formatLocalDateTime(endDt)}`;
+      dueLine = `DUE:${formatLocalDateTime(endDt)}`;
     } else {
       const days =
         todo.durationValue && todo.durationValue > 0
@@ -151,25 +177,24 @@ export function buildUserIcsFeed(
             ? Math.max(1, Math.ceil(todo.durationValue))
             : Math.max(1, Math.ceil(todo.durationValue / 24))
           : 1;
-      lines.push(`DTSTART;VALUE=DATE:${formatDateCompact(todo.startDate)}`);
-      lines.push(`DTEND;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`);
+      dtStartLine = `DTSTART;VALUE=DATE:${formatDateCompact(todo.startDate)}`;
+      dtEndLine = `DTEND;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`;
+      dueLine = `DUE;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`;
     }
 
-    const rrule = buildIcsRrule(todo);
-    if (rrule) {
-      lines.push(`RRULE:${rrule}`);
-    }
-
-    const summaryPrefix = todo.completed ? '[Done] ' : '';
-    lines.push(`SUMMARY:${escapeIcsText(`${summaryPrefix}${todo.title}`)}`);
-
-    const descParts: string[] = [`List: ${listTitle}`];
+    const descParts: string[] = [
+      `List: ${listTitle}`,
+      `Status: ${todo.completed ? 'Completed' : 'Active'}`,
+    ];
     const hierarchy = buildPath(todo);
     if (hierarchy && hierarchy !== todo.title) {
       descParts.push(`Path: ${hierarchy}`);
     }
     if (todo.durationValue) {
       descParts.push(`Duration: ${todo.durationValue} ${todo.durationUnit}`);
+    }
+    if (treeNode && treeNode.children.length > 0) {
+      descParts.push(`Progress: ${percentComplete}%`);
     }
     const repeatSummary = formatRepeatSummary(todo);
     if (repeatSummary) {
@@ -178,14 +203,53 @@ export function buildUserIcsFeed(
     if (todo.completed && todo.completedByName) {
       descParts.push(`Completed by: ${todo.completedByName}`);
     }
+    if (todo.completed && todo.completedAt) {
+      descParts.push(`Completed at: ${todo.completedAt}`);
+    }
     if (todo.notes) {
       descParts.push('', todo.notes);
     }
+    const escapedDesc = escapeIcsText(descParts.join('\n'));
+    const escapedCategory = escapeIcsText(listTitle);
 
-    lines.push(`DESCRIPTION:${escapeIcsText(descParts.join('\n'))}`);
-    lines.push(`CATEGORIES:${escapeIcsText(listTitle)}`);
-    lines.push(`STATUS:${todo.completed ? 'COMPLETED' : 'NEEDS-ACTION'}`);
+    // 1. Calendar event representation (RFC 5545 VEVENT uses CONFIRMED / CANCELLED)
+    lines.push('BEGIN:VEVENT');
+    lines.push(`UID:${todo.id}@taskman.local`);
+    lines.push(`DTSTAMP:${stamp}`);
+    lines.push(`LAST-MODIFIED:${stamp}`);
+    lines.push(`SEQUENCE:${sequence}`);
+    lines.push(dtStartLine);
+    lines.push(dtEndLine);
+    if (rrule) {
+      lines.push(`RRULE:${rrule}`);
+    }
+    lines.push(`SUMMARY:${escapeIcsText(`${todo.completed ? '[Done] ' : ''}${todo.title}`)}`);
+    lines.push(`DESCRIPTION:${escapedDesc}`);
+    lines.push(`CATEGORIES:${escapedCategory}`);
+    lines.push(`STATUS:${todo.completed ? 'CANCELLED' : 'CONFIRMED'}`);
+    lines.push(`TRANSP:${todo.completed ? 'TRANSPARENT' : 'OPAQUE'}`);
     lines.push('END:VEVENT');
+
+    // 2. Native task representation (RFC 5545 VTODO uses NEEDS-ACTION / COMPLETED)
+    lines.push('BEGIN:VTODO');
+    lines.push(`UID:${todo.id}-todo@taskman.local`);
+    lines.push(`DTSTAMP:${stamp}`);
+    lines.push(`LAST-MODIFIED:${stamp}`);
+    lines.push(`SEQUENCE:${sequence}`);
+    lines.push(dtStartLine);
+    lines.push(dueLine);
+    if (rrule) {
+      lines.push(`RRULE:${rrule}`);
+    }
+    lines.push(`SUMMARY:${escapeIcsText(todo.title)}`);
+    lines.push(`DESCRIPTION:${escapedDesc}`);
+    lines.push(`CATEGORIES:${escapedCategory}`);
+    lines.push(`STATUS:${todo.completed ? 'COMPLETED' : 'NEEDS-ACTION'}`);
+    lines.push(`PERCENT-COMPLETE:${percentComplete}`);
+    if (todo.completed) {
+      lines.push(`COMPLETED:${formatUtcStamp(todo.completedAt || updatedIso)}`);
+    }
+    lines.push('END:VTODO');
   }
 
   lines.push('END:VCALENDAR');
