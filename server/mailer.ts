@@ -5,6 +5,7 @@ export interface SmtpConfigStatus {
   host: string;
   port: number;
   secure: boolean;
+  allowInvalidCert: boolean;
   from: string;
 }
 
@@ -13,12 +14,18 @@ export function getSmtpStatus(): SmtpConfigStatus {
   const port = Number(process.env.SMTP_PORT || 587);
   const secure = process.env.SMTP_SECURE === 'true';
   const from = (process.env.SMTP_FROM || 'taskman <noreply@example.com>').trim();
+  const isLoopback = ['127.0.0.1', 'localhost', '::1'].includes(host.toLowerCase());
+  const allowInvalidCert =
+    process.env.SMTP_ALLOW_INVALID_CERT === 'true' ||
+    process.env.SMTP_TLS_REJECT_UNAUTHORIZED === 'false' ||
+    (isLoopback && process.env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'true');
 
   return {
     configured: Boolean(host),
     host,
     port: Number.isFinite(port) ? port : 587,
     secure,
+    allowInvalidCert,
     from,
   };
 }
@@ -29,12 +36,15 @@ function createTransporter() {
 
   const user = (process.env.SMTP_USER || '').trim();
   const pass = process.env.SMTP_PASS || '';
+  const ignoreTLS = process.env.SMTP_IGNORE_TLS === 'true';
 
   return nodemailer.createTransport({
     host: status.host,
     port: status.port,
     secure: status.secure,
     auth: user ? { user, pass } : undefined,
+    ...(ignoreTLS ? { ignoreTLS: true } : {}),
+    ...(status.allowInvalidCert ? { tls: { rejectUnauthorized: false } } : {}),
   });
 }
 
