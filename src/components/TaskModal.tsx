@@ -3,12 +3,16 @@ import { Plus, Repeat, X } from 'lucide-react';
 import type { DurationUnit, RepeatFrequency, TodoItem, TodoTreeNode, WeekdayCode } from '../types/taskman.ts';
 import {
   daysInMonthUtc,
+  formatOrdinalWeekdayToken,
   formatYearDateLabel,
   MONTH_OPTIONS,
   normalizeYearDates,
+  ORDINAL_OPTIONS,
   parseMonthDaysInput,
+  parseYearScheduleEntries,
   WEEKDAY_OPTIONS,
 } from '../utils/recurrence.ts';
+import type { OrdinalPosition } from '../utils/recurrence.ts';
 import { flattenTodoTreeOptions } from '../utils/taskTree.ts';
 
 export interface TaskSavePayload {
@@ -88,6 +92,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [monthlyDaysInput, setMonthlyDaysInput] = useState<string>('');
   const [repeatYearMonth, setRepeatYearMonth] = useState<number>(1);
   const [repeatYearDay, setRepeatYearDay] = useState<number>(1);
+  const [yearlyAddMode, setYearlyAddMode] = useState<'date' | 'weekday'>('date');
+  const [repeatYearOrdinal, setRepeatYearOrdinal] = useState<OrdinalPosition>(1);
+  const [repeatYearWeekday, setRepeatYearWeekday] = useState<WeekdayCode>('FR');
   const [repeatYearDates, setRepeatYearDates] = useState<string[]>([]);
   const [repeatEndMode, setRepeatEndMode] = useState<'forever' | 'count'>('forever');
   const [repeatEndCountInput, setRepeatEndCountInput] = useState<string>('5');
@@ -120,6 +127,17 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setRepeatYearDates(yearDates);
       setRepeatYearMonth(editingTodo.repeatYearMonth || defaults.month);
       setRepeatYearDay(editingTodo.repeatYearDay || defaults.monthDay);
+      const parsedEntries = parseYearScheduleEntries(yearDates);
+      const firstEntry = parsedEntries[0];
+      if (firstEntry?.kind === 'weekday') {
+        setYearlyAddMode('weekday');
+        setRepeatYearOrdinal(firstEntry.ordinal);
+        setRepeatYearWeekday(firstEntry.weekday);
+      } else {
+        setYearlyAddMode('date');
+        setRepeatYearOrdinal(1);
+        setRepeatYearWeekday(defaults.weekday);
+      }
       setRepeatEndMode(editingTodo.repeatEndCount !== null ? 'count' : 'forever');
       setRepeatEndCountInput(
         editingTodo.repeatEndCount !== null ? String(editingTodo.repeatEndCount) : '5'
@@ -140,6 +158,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setRepeatYearDates([]);
       setRepeatYearMonth(defaults.month);
       setRepeatYearDay(defaults.monthDay);
+      setYearlyAddMode('date');
+      setRepeatYearOrdinal(1);
+      setRepeatYearWeekday(defaults.weekday);
       setRepeatEndMode('forever');
       setRepeatEndCountInput('5');
     }
@@ -202,8 +223,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     setRepeatYearDates((prev) => normalizeYearDates([...prev, mmdd]));
   };
 
-  const handleRemoveYearDate = (mmdd: string) => {
-    setRepeatYearDates((prev) => prev.filter((d) => d !== mmdd));
+  const handleAddYearWeekday = () => {
+    const token = formatOrdinalWeekdayToken(repeatYearMonth, repeatYearOrdinal, repeatYearWeekday);
+    setRepeatYearDates((prev) => normalizeYearDates([...prev, token]));
+  };
+
+  const handleRemoveYearDate = (token: string) => {
+    setRepeatYearDates((prev) => prev.filter((d) => d !== token));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -239,8 +265,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
 
     const normalizedYearDates = repeatFrequency === 'yearly' ? normalizeYearDates(repeatYearDates) : [];
-    const firstYearPair = normalizedYearDates[0]
-      ? normalizedYearDates[0].split('-').map(Number)
+    const firstYearEntry = normalizedYearDates.length > 0
+      ? parseYearScheduleEntries(normalizedYearDates)[0]
       : null;
 
     setBusy(true);
@@ -258,8 +284,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         repeatFrequency,
         repeatWeekdays: repeatFrequency === 'weekly' ? repeatWeekdays : [],
         repeatMonthDays: repeatFrequency === 'monthly' ? repeatMonthDays : [],
-        repeatYearMonth: firstYearPair ? firstYearPair[0] : null,
-        repeatYearDay: firstYearPair ? firstYearPair[1] : null,
+        repeatYearMonth: firstYearEntry ? firstYearEntry.month : null,
+        repeatYearDay: firstYearEntry && firstYearEntry.kind === 'date' ? firstYearEntry.day : null,
         repeatYearDates: normalizedYearDates,
         repeatEndCount: repeatFrequency !== 'none' ? parsedEndCount : null,
       });
@@ -521,7 +547,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-semibold text-slate-700">
-                    Dates in the year
+                    Yearly schedule rules
                     {repeatYearDates.length > 0 && (
                       <span className="ml-1.5 font-mono font-normal text-slate-500 tabular-nums">
                         ({repeatYearDates.length} selected)
@@ -539,79 +565,177 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   )}
                 </div>
 
-                <div className="grid grid-cols-[1fr_5.5rem_auto] gap-2 items-end">
-                  <div>
-                    <label htmlFor="task-repeat-year-month" className="block text-[11px] font-semibold text-slate-600">
-                      Month
-                    </label>
-                    <select
-                      id="task-repeat-year-month"
-                      value={repeatYearMonth}
-                      onChange={(e) => {
-                        const nextMonth = Number(e.target.value);
-                        setRepeatYearMonth(nextMonth);
-                        const maxD = daysInMonthUtc(2024, nextMonth);
-                        if (repeatYearDay > maxD) setRepeatYearDay(maxD);
-                      }}
-                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                    >
-                      {MONTH_OPTIONS.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="task-repeat-year-day" className="block text-[11px] font-semibold text-slate-600">
-                      Day
-                    </label>
-                    <input
-                      id="task-repeat-year-day"
-                      type="number"
-                      min={1}
-                      max={maxDayForSelectedYearMonth}
-                      value={repeatYearDay}
-                      onChange={(e) => setRepeatYearDay(Math.max(1, Math.min(31, Number(e.target.value) || 1)))}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddYearDate();
-                        }
-                      }}
-                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
-                    />
-                  </div>
-
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-200/70 p-1">
                   <button
                     type="button"
-                    onClick={handleAddYearDate}
-                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors"
+                    onClick={() => setYearlyAddMode('date')}
+                    aria-pressed={yearlyAddMode === 'date'}
+                    className={`min-h-[36px] rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                      yearlyAddMode === 'date'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Add</span>
+                    Specific date
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setYearlyAddMode('weekday')}
+                    aria-pressed={yearlyAddMode === 'weekday'}
+                    className={`min-h-[36px] rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                      yearlyAddMode === 'weekday'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Weekday of month
                   </button>
                 </div>
 
+                {yearlyAddMode === 'date' ? (
+                  <div className="grid grid-cols-[1fr_5.5rem_auto] gap-2 items-end">
+                    <div>
+                      <label htmlFor="task-repeat-year-month" className="block text-[11px] font-semibold text-slate-600">
+                        Month
+                      </label>
+                      <select
+                        id="task-repeat-year-month"
+                        value={repeatYearMonth}
+                        onChange={(e) => {
+                          const nextMonth = Number(e.target.value);
+                          setRepeatYearMonth(nextMonth);
+                          const maxD = daysInMonthUtc(2024, nextMonth);
+                          if (repeatYearDay > maxD) setRepeatYearDay(maxD);
+                        }}
+                        className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                      >
+                        {MONTH_OPTIONS.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="task-repeat-year-day" className="block text-[11px] font-semibold text-slate-600">
+                        Day
+                      </label>
+                      <input
+                        id="task-repeat-year-day"
+                        type="number"
+                        min={1}
+                        max={maxDayForSelectedYearMonth}
+                        value={repeatYearDay}
+                        onChange={(e) => setRepeatYearDay(Math.max(1, Math.min(31, Number(e.target.value) || 1)))}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddYearDate();
+                          }
+                        }}
+                        className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleAddYearDate}
+                      className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor="task-repeat-year-ordinal" className="block text-[11px] font-semibold text-slate-600">
+                          Which
+                        </label>
+                        <select
+                          id="task-repeat-year-ordinal"
+                          value={repeatYearOrdinal}
+                          onChange={(e) => setRepeatYearOrdinal(Number(e.target.value) as OrdinalPosition)}
+                          className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          {ORDINAL_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label htmlFor="task-repeat-year-weekday" className="block text-[11px] font-semibold text-slate-600">
+                          Weekday
+                        </label>
+                        <select
+                          id="task-repeat-year-weekday"
+                          value={repeatYearWeekday}
+                          onChange={(e) => setRepeatYearWeekday(e.target.value as WeekdayCode)}
+                          className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          {WEEKDAY_OPTIONS.map((wd) => (
+                            <option key={wd.code} value={wd.code}>
+                              {wd.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-[1fr_auto] gap-2 items-end">
+                      <div>
+                        <label htmlFor="task-repeat-year-wd-month" className="block text-[11px] font-semibold text-slate-600">
+                          Of month
+                        </label>
+                        <select
+                          id="task-repeat-year-wd-month"
+                          value={repeatYearMonth}
+                          onChange={(e) => setRepeatYearMonth(Number(e.target.value))}
+                          className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          {MONTH_OPTIONS.map((m) => (
+                            <option key={m.value} value={m.value}>
+                              {m.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleAddYearWeekday}
+                        className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {repeatYearDates.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
-                    {repeatYearDates.map((mmdd) => (
+                    {repeatYearDates.map((token) => (
                       <button
-                        key={mmdd}
+                        key={token}
                         type="button"
-                        onClick={() => handleRemoveYearDate(mmdd)}
-                        aria-label={`Remove ${formatYearDateLabel(mmdd)}`}
+                        onClick={() => handleRemoveYearDate(token)}
+                        aria-label={`Remove ${formatYearDateLabel(token)}`}
                         className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-2.5 text-xs font-semibold text-slate-800 hover:border-red-200 hover:bg-red-50 hover:text-red-700 transition-colors tabular-nums"
                       >
-                        <span>{formatYearDateLabel(mmdd)}</span>
+                        <span>{formatYearDateLabel(token)}</span>
                         <X className="h-3.5 w-3.5 text-slate-400" />
                       </button>
                     ))}
                   </div>
                 ) : (
                   <p className="text-[11px] text-amber-700">
-                    Pick a month and day above and click Add to schedule one or more yearly dates.
+                    Add one or more specific dates or weekday-of-month rules (such as First Friday of March).
                   </p>
                 )}
               </div>

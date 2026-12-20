@@ -1,5 +1,9 @@
 import type { TaskList, TodoItem, TodoTreeNode, UserPublic } from '../src/types/taskman.ts';
-import { computeNextRepeatDate, formatRepeatSummary, parseYearDatePairs } from '../src/utils/recurrence.ts';
+import {
+  computeNextRepeatDate,
+  formatRepeatSummary,
+  parseYearScheduleEntries,
+} from '../src/utils/recurrence.ts';
 import { buildTodoTree } from '../src/utils/taskTree.ts';
 
 function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): string[] {
@@ -17,29 +21,64 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
   }
 
   if (todo.repeatFrequency === 'yearly') {
-    const pairs = parseYearDatePairs(
+    const entries = parseYearScheduleEntries(
       todo.repeatYearDates || [],
       todo.repeatYearMonth,
       todo.repeatYearDay
     );
-    if (pairs.length > 1) {
-      const uniqueMonths = Array.from(new Set(pairs.map((p) => p.month))).sort((a, b) => a - b);
-      const uniqueDays = Array.from(new Set(pairs.map((p) => p.day))).sort((a, b) => a - b);
 
-      // Single month or single day can be represented accurately via BYMONTH + BYMONTHDAY
-      if (uniqueMonths.length === 1 || uniqueDays.length === 1) {
-        const parts = [
-          'FREQ=YEARLY',
-          `BYMONTH=${uniqueMonths.join(',')}`,
-          `BYMONTHDAY=${uniqueDays.join(',')}`,
-        ];
-        if (remainingCount !== null) {
-          parts.push(`COUNT=${remainingCount}`);
+    if (entries.length === 1) {
+      const entry = entries[0];
+      const parts = ['FREQ=YEARLY', `BYMONTH=${entry.month}`];
+      if (entry.kind === 'weekday') {
+        parts.push(`BYDAY=${entry.ordinal}${entry.weekday}`);
+      } else {
+        parts.push(`BYMONTHDAY=${entry.day}`);
+      }
+      if (remainingCount !== null) {
+        parts.push(`COUNT=${remainingCount}`);
+      }
+      return [`RRULE:${parts.join(';')}`];
+    }
+
+    if (entries.length > 1) {
+      const allDates = entries.every((e) => e.kind === 'date');
+      const allWeekdays = entries.every((e) => e.kind === 'weekday');
+
+      if (allDates) {
+        const dateEntries = entries as Array<Extract<(typeof entries)[number], { kind: 'date' }>>;
+        const uniqueMonths = Array.from(new Set(dateEntries.map((p) => p.month))).sort((a, b) => a - b);
+        const uniqueDays = Array.from(new Set(dateEntries.map((p) => p.day))).sort((a, b) => a - b);
+        if (uniqueMonths.length === 1 || uniqueDays.length === 1) {
+          const parts = [
+            'FREQ=YEARLY',
+            `BYMONTH=${uniqueMonths.join(',')}`,
+            `BYMONTHDAY=${uniqueDays.join(',')}`,
+          ];
+          if (remainingCount !== null) {
+            parts.push(`COUNT=${remainingCount}`);
+          }
+          return [`RRULE:${parts.join(';')}`];
         }
-        return [`RRULE:${parts.join(';')}`];
+      } else if (allWeekdays) {
+        const wdEntries = entries as Array<Extract<(typeof entries)[number], { kind: 'weekday' }>>;
+        const uniqueMonths = Array.from(new Set(wdEntries.map((p) => p.month))).sort((a, b) => a - b);
+        const uniqueByDays = Array.from(new Set(wdEntries.map((p) => `${p.ordinal}${p.weekday}`)));
+        if (uniqueMonths.length === 1 || uniqueByDays.length === 1) {
+          const parts = [
+            'FREQ=YEARLY',
+            `BYMONTH=${uniqueMonths.join(',')}`,
+            `BYDAY=${uniqueByDays.join(',')}`,
+          ];
+          if (remainingCount !== null) {
+            parts.push(`COUNT=${remainingCount}`);
+          }
+          return [`RRULE:${parts.join(';')}`];
+        }
       }
 
-      // Mixed months & days would create a Cartesian product in RRULE; emit exact RDATE occurrences instead
+      // Mixed fixed dates + ordinal weekdays or multi-month/multi-day Cartesian combinations:
+      // emit exact RDATE occurrences so external calendars display the exact schedule.
       const maxFuture = remainingCount !== null ? Math.min(25, remainingCount - 1) : 25;
       if (maxFuture <= 0) return [];
       const rdates: string[] = [];
@@ -65,16 +104,6 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
     parts.push(`BYDAY=${todo.repeatWeekdays.join(',')}`);
   } else if (todo.repeatFrequency === 'monthly' && todo.repeatMonthDays.length > 0) {
     parts.push(`BYMONTHDAY=${todo.repeatMonthDays.join(',')}`);
-  } else if (todo.repeatFrequency === 'yearly') {
-    const pairs = parseYearDatePairs(
-      todo.repeatYearDates || [],
-      todo.repeatYearMonth,
-      todo.repeatYearDay
-    );
-    if (pairs[0]) {
-      parts.push(`BYMONTH=${pairs[0].month}`);
-      parts.push(`BYMONTHDAY=${pairs[0].day}`);
-    }
   }
 
   if (remainingCount !== null) {
