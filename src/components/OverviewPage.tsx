@@ -214,61 +214,73 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   const isEmpty = !groupByList && sortMode !== 'list' ? flatItems.length === 0 : listGroups.length === 0;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3 sm:space-y-5">
       {/* KPI Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <p className="text-xs font-semibold text-slate-500">Active Tasks</p>
-          <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+      <div className="grid grid-cols-4 gap-2 sm:gap-3">
+        <div className="rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4">
+          <p className="text-[10px] sm:text-xs font-semibold text-slate-500 truncate">
+            <span className="sm:hidden">Active</span>
+            <span className="hidden sm:inline">Active Tasks</span>
+          </p>
+          <p className="mt-0.5 sm:mt-1 font-mono text-lg sm:text-2xl font-bold text-slate-900 tabular-nums leading-tight">
             {metrics.active}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <p className="text-xs font-semibold text-slate-500">Completed Tasks</p>
-          <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4">
+          <p className="text-[10px] sm:text-xs font-semibold text-slate-500 truncate">
+            <span className="sm:hidden">Done</span>
+            <span className="hidden sm:inline">Completed Tasks</span>
+          </p>
+          <p className="mt-0.5 sm:mt-1 font-mono text-lg sm:text-2xl font-bold text-slate-900 tabular-nums leading-tight">
             {metrics.completed}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <p className="text-xs font-semibold text-slate-500">Due or Overdue</p>
-          <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4">
+          <p className="text-[10px] sm:text-xs font-semibold text-slate-500 truncate">
+            <span className="sm:hidden">Due</span>
+            <span className="hidden sm:inline">Due or Overdue</span>
+          </p>
+          <p className="mt-0.5 sm:mt-1 font-mono text-lg sm:text-2xl font-bold text-slate-900 tabular-nums leading-tight">
             {metrics.dueOrOverdueActive}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <p className="text-xs font-semibold text-slate-500">
-            {!groupByList && sortMode !== 'list' ? 'Tasks Shown' : 'Lists Shown'}
+        <div className="rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4">
+          <p className="text-[10px] sm:text-xs font-semibold text-slate-500 truncate">
+            <span className="sm:hidden">{!groupByList && sortMode !== 'list' ? 'Shown' : 'Lists'}</span>
+            <span className="hidden sm:inline">
+              {!groupByList && sortMode !== 'list' ? 'Tasks Shown' : 'Lists Shown'}
+            </span>
           </p>
-          <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+          <p className="mt-0.5 sm:mt-1 font-mono text-lg sm:text-2xl font-bold text-slate-900 tabular-nums leading-tight">
             {!groupByList && sortMode !== 'list' ? shownCount : listGroups.length}
           </p>
         </div>
       </div>
 
       {/* Controls Card */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-5 space-y-2 sm:space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 sm:gap-3">
           <div className="relative flex-1 max-w-md">
-            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 text-slate-400" />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter tasks across all lists..."
-              className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+              className="w-full min-h-[36px] sm:min-h-[42px] rounded-lg sm:rounded-xl border border-slate-200 bg-slate-50 pl-8 sm:pl-9 pr-3 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center gap-2">
-              <label htmlFor="overview-sort" className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <label htmlFor="overview-sort" className="text-[11px] sm:text-xs font-semibold text-slate-600 whitespace-nowrap">
                 Sort
               </label>
               <select
                 id="overview-sort"
                 value={sortMode}
                 onChange={(e) => handleSortChange(e.target.value as OverviewSortMode)}
-                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700 focus:border-blue-600 focus:outline-none"
+                className="min-h-[36px] sm:min-h-[42px] rounded-lg sm:rounded-xl border border-slate-200 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-700 focus:border-blue-600 focus:outline-none"
               >
                 <option value="list">List order</option>
                 <option value="priority">Priority (highest first)</option>
@@ -277,11 +289,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             </div>
 
             {sortMode !== 'list' && (
-              <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+              <div className="flex items-center gap-0.5 sm:gap-1 rounded-lg sm:rounded-xl bg-slate-100 p-0.5 sm:p-1">
                 <button
                   type="button"
                   onClick={() => setGroupByList(false)}
-                  className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`min-h-[30px] sm:min-h-[34px] rounded-md sm:rounded-lg px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
                     !groupByList ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -290,7 +302,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setGroupByList(true)}
-                  className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`min-h-[30px] sm:min-h-[34px] rounded-md sm:rounded-lg px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
                     groupByList ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -303,7 +315,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               type="button"
               onClick={onRefresh}
               disabled={!canRefresh || isRefreshing}
-              className="min-h-[42px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="hidden sm:inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
@@ -311,23 +323,26 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5 pt-2 border-t border-slate-100">
           <button
             type="button"
             role="switch"
             aria-checked={dueOrOverdueOnly}
             onClick={() => setDueOrOverdueOnly((prev) => !prev)}
-            className="min-h-[40px] inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            className="min-h-[32px] sm:min-h-[40px] inline-flex items-center gap-1.5 sm:gap-2.5 rounded-lg sm:rounded-xl border border-slate-200 bg-white px-2 sm:px-3 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
           >
-            <span>Due or overdue only</span>
+            <span>
+              <span className="sm:hidden">Due/overdue</span>
+              <span className="hidden sm:inline">Due or overdue only</span>
+            </span>
             <span
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+              className={`relative inline-flex h-4 w-7 sm:h-5 sm:w-9 shrink-0 items-center rounded-full transition-colors ${
                 dueOrOverdueOnly ? 'bg-blue-600' : 'bg-slate-300'
               }`}
             >
               <span
-                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                  dueOrOverdueOnly ? 'translate-x-4.5' : 'translate-x-1'
+                className={`inline-block h-3 w-3 sm:h-3.5 sm:w-3.5 rounded-full bg-white transition-transform ${
+                  dueOrOverdueOnly ? 'translate-x-3.5 sm:translate-x-4.5' : 'translate-x-0.5 sm:translate-x-1'
                 }`}
               />
             </span>
@@ -338,17 +353,20 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             role="switch"
             aria-checked={createdByMeOnly}
             onClick={() => setCreatedByMeOnly((prev) => !prev)}
-            className="min-h-[40px] inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            className="min-h-[32px] sm:min-h-[40px] inline-flex items-center gap-1.5 sm:gap-2.5 rounded-lg sm:rounded-xl border border-slate-200 bg-white px-2 sm:px-3 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
           >
-            <span>Created by me only</span>
+            <span>
+              <span className="sm:hidden">Mine only</span>
+              <span className="hidden sm:inline">Created by me only</span>
+            </span>
             <span
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+              className={`relative inline-flex h-4 w-7 sm:h-5 sm:w-9 shrink-0 items-center rounded-full transition-colors ${
                 createdByMeOnly ? 'bg-blue-600' : 'bg-slate-300'
               }`}
             >
               <span
-                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                  createdByMeOnly ? 'translate-x-4.5' : 'translate-x-1'
+                className={`inline-block h-3 w-3 sm:h-3.5 sm:w-3.5 rounded-full bg-white transition-transform ${
+                  createdByMeOnly ? 'translate-x-3.5 sm:translate-x-4.5' : 'translate-x-0.5 sm:translate-x-1'
                 }`}
               />
             </span>
@@ -359,17 +377,20 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             role="switch"
             aria-checked={includeCompleted}
             onClick={() => setIncludeCompleted((prev) => !prev)}
-            className="min-h-[40px] inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+            className="min-h-[32px] sm:min-h-[40px] inline-flex items-center gap-1.5 sm:gap-2.5 rounded-lg sm:rounded-xl border border-slate-200 bg-white px-2 sm:px-3 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
           >
-            <span>Include completed</span>
+            <span>
+              <span className="sm:hidden">Completed</span>
+              <span className="hidden sm:inline">Include completed</span>
+            </span>
             <span
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+              className={`relative inline-flex h-4 w-7 sm:h-5 sm:w-9 shrink-0 items-center rounded-full transition-colors ${
                 includeCompleted ? 'bg-blue-600' : 'bg-slate-300'
               }`}
             >
               <span
-                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                  includeCompleted ? 'translate-x-4.5' : 'translate-x-1'
+                className={`inline-block h-3 w-3 sm:h-3.5 sm:w-3.5 rounded-full bg-white transition-transform ${
+                  includeCompleted ? 'translate-x-3.5 sm:translate-x-4.5' : 'translate-x-0.5 sm:translate-x-1'
                 }`}
               />
             </span>
@@ -433,11 +454,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         </div>
       ) : !groupByList && sortMode !== 'list' ? (
         /* Unified Cross-List Sorted Queue */
-        <div className="space-y-2.5">
+        <div className="space-y-1.5 sm:space-y-2.5">
           {flatItems.map(({ list, node, canEdit }) => {
             const isOwned = list.myPermission === 'owner';
             return (
-              <div key={node.id} className="space-y-1">
+              <div key={node.id} className="space-y-0.5 sm:space-y-1">
                 <div className="flex items-center justify-between gap-2 px-1">
                   <button
                     type="button"
@@ -475,24 +496,24 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         </div>
       ) : (
         /* Grouped by Task List */
-        <div className="space-y-5">
+        <div className="space-y-3 sm:space-y-5">
           {listGroups.map(({ list, visibleTree, activeCount, completedCount, totalCount, canEdit }) => {
             const isOwned = list.myPermission === 'owner';
             return (
-              <section key={list.id} className="space-y-2.5">
+              <section key={list.id} className="space-y-1.5 sm:space-y-2.5">
                 <div
-                  className={`flex items-center justify-between gap-3 rounded-xl px-3 py-2 border ${
+                  className={`flex items-center justify-between gap-2 sm:gap-3 rounded-xl px-2 py-1.5 sm:px-3 sm:py-2 border ${
                     isOwned
                       ? 'border-transparent bg-transparent px-1'
                       : 'border-amber-200/80 bg-amber-50/60'
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2.5">
-                      <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
-                      <h2 className="text-sm font-bold text-slate-900 truncate">{list.title}</h2>
+                    <div className="flex items-center gap-2 sm:gap-2.5">
+                      <span className="h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
+                      <h2 className="text-[13px] sm:text-sm font-bold text-slate-900 truncate">{list.title}</h2>
                     </div>
-                    <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] sm:text-xs text-slate-500 leading-tight">
                       {isOwned ? (
                         <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
                           <User className="h-3 w-3 text-slate-400" />
@@ -525,14 +546,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenList(list.id)}
-                    className="min-h-[38px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+                    className="min-h-[32px] sm:min-h-[38px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 sm:px-3 text-[11px] sm:text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
                   >
-                    <span>Open List</span>
+                    <span className="sm:hidden">Open</span>
+                    <span className="hidden sm:inline">Open List</span>
                     <ArrowUpRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
 
-                <div className="space-y-2.5">
+                <div className="space-y-1.5 sm:space-y-2.5">
                   {sortTree(visibleTree).map((node) => (
                     <TodoTreeItem
                       key={node.id}

@@ -1236,7 +1236,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
+        <main className="flex-1 p-2.5 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
           {viewSection === 'overview' ? (
             <OverviewPage
               lists={lists}
@@ -1413,16 +1413,16 @@ export default function App() {
               </button>
             </div>
           ) : (
-            <div className="space-y-5">
+            <div className="space-y-3 sm:space-y-5">
               {/* List Header & Summary Strip */}
               <div
-                className={`rounded-2xl border p-5 ${
+                className={`rounded-xl sm:rounded-2xl border p-3 sm:p-5 ${
                   activeList.myPermission === 'owner'
                     ? 'border-slate-200 bg-white'
                     : 'border-amber-200 border-l-4 border-l-amber-400 bg-amber-50/40'
                 }`}
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2.5">
                       <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: activeList.color }} />
@@ -1488,15 +1488,15 @@ export default function App() {
                 </div>
 
                 {/* Search & Segmented Status Filter */}
-                <div className="mt-4 pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="mt-2.5 pt-2.5 sm:mt-4 sm:pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
                   <div className="relative flex-1 max-w-sm">
-                    <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 text-slate-400" />
                     <input
                       type="search"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="Filter tasks or completer..."
-                      className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                      className="w-full min-h-[36px] sm:min-h-[40px] rounded-lg sm:rounded-xl border border-slate-200 bg-slate-50 pl-8 sm:pl-9 pr-3 text-xs sm:text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
                     />
                   </div>
 
@@ -1552,7 +1552,7 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="space-y-1.5 sm:space-y-2.5">
                   {visibleTree.map((node) => (
                     <TodoTreeItem
                       key={node.id}
