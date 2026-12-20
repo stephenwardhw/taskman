@@ -8,20 +8,26 @@ import type {
   ShareMode,
   SharePermission,
   TaskList,
+  TaskListGroupShare,
   TaskListShare,
+  TaskPriority,
   TodoItem,
+  UserGroup,
   UserPublic,
   UserRole,
   WeekdayCode,
 } from '../src/types/taskman.ts';
 import {
+  computeNextDeadlineDate,
   computeNextRepeatDate,
   normalizeMonthDays,
   normalizeRecurrenceRule,
+  normalizeRepeatInterval,
   normalizeWeekdays,
   normalizeYearDates,
   shouldSpawnNextOccurrence,
 } from '../src/utils/recurrence.ts';
+import { normalizePriority } from '../src/utils/taskTree.ts';
 import { generateToken, hashPassword } from './security.ts';
 
 export interface StoredUser extends UserPublic {
@@ -71,17 +77,34 @@ export interface UpdateListInput {
   allUsersPermission?: SharePermission;
 }
 
+export interface CreateGroupInput {
+  ownerId: string;
+  name: string;
+  description: string;
+  memberIds: string[];
+}
+
+export interface UpdateGroupInput {
+  name?: string;
+  description?: string;
+  memberIds?: string[];
+}
+
 export interface CreateTodoInput {
   id?: string;
   listId: string;
   parentId: string | null;
   title: string;
   notes: string;
+  priority?: TaskPriority;
   startDate: string | null;
   startTime: string | null;
+  dueDate?: string | null;
+  dueTime?: string | null;
   durationValue: number | null;
   durationUnit: DurationUnit;
   repeatFrequency?: RepeatFrequency;
+  repeatInterval?: number;
   repeatWeekdays?: WeekdayCode[];
   repeatMonthDays?: number[];
   repeatYearMonth?: number | null;
@@ -98,11 +121,15 @@ export interface UpdateTodoInput {
   parentId?: string | null;
   title?: string;
   notes?: string;
+  priority?: TaskPriority;
   startDate?: string | null;
   startTime?: string | null;
+  dueDate?: string | null;
+  dueTime?: string | null;
   durationValue?: number | null;
   durationUnit?: DurationUnit;
   repeatFrequency?: RepeatFrequency;
+  repeatInterval?: number;
   repeatWeekdays?: WeekdayCode[];
   repeatMonthDays?: number[];
   repeatYearMonth?: number | null;
@@ -137,6 +164,12 @@ export interface DatabaseStore {
   createPasswordResetToken(userId: string, tokenHash: string, expiresAt: string): Promise<void>;
   consumePasswordResetToken(tokenHash: string): Promise<string | null>;
 
+  listGroupsForUser(userId: string, isAdmin: boolean): Promise<UserGroup[]>;
+  getGroupById(groupId: string): Promise<UserGroup | null>;
+  createGroup(input: CreateGroupInput): Promise<UserGroup>;
+  updateGroup(groupId: string, input: UpdateGroupInput): Promise<UserGroup | null>;
+  deleteGroup(groupId: string): Promise<boolean>;
+
   listAccessibleLists(userId: string): Promise<TaskList[]>;
   getListForUser(listId: string, userId: string): Promise<TaskList | null>;
   createList(input: CreateListInput): Promise<TaskList>;
@@ -147,6 +180,11 @@ export interface DatabaseStore {
     shares: Array<{ userId: string; permission: SharePermission }>
   ): Promise<TaskListShare[]>;
   removeListShare(listId: string, targetUserId: string): Promise<boolean>;
+  replaceListGroupShares(
+    listId: string,
+    groupShares: Array<{ groupId: string; permission: SharePermission }>
+  ): Promise<TaskListGroupShare[]>;
+  removeListGroupShare(listId: string, groupId: string): Promise<boolean>;
 
   listTodosByListIds(listIds: string[]): Promise<TodoItem[]>;
   getTodoById(todoId: string): Promise<TodoItem | null>;
@@ -321,17 +359,56 @@ class MySqlStore implements DatabaseStore {
     `);
 
     await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS user_groups (
+        id VARCHAR(36) PRIMARY KEY,
+        owner_id VARCHAR(36) NOT NULL,
+        name VARCHAR(150) NOT NULL,
+        description TEXT NOT NULL,
+        created_at DATETIME NOT NULL,
+        updated_at DATETIME NOT NULL,
+        FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS user_group_members (
+        id VARCHAR(36) PRIMARY KEY,
+        group_id VARCHAR(36) NOT NULL,
+        user_id VARCHAR(36) NOT NULL,
+        UNIQUE KEY uniq_group_user (group_id, user_id),
+        FOREIGN KEY (group_id) REFERENCES user_groups(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS task_list_group_shares (
+        id VARCHAR(36) PRIMARY KEY,
+        list_id VARCHAR(36) NOT NULL,
+        group_id VARCHAR(36) NOT NULL,
+        permission ENUM('viewer', 'editor') NOT NULL DEFAULT 'viewer',
+        UNIQUE KEY uniq_list_group (list_id, group_id),
+        FOREIGN KEY (list_id) REFERENCES task_lists(id) ON DELETE CASCADE,
+        FOREIGN KEY (group_id) REFERENCES user_groups(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await this.pool.query(`
       CREATE TABLE IF NOT EXISTS todos (
         id VARCHAR(36) PRIMARY KEY,
         list_id VARCHAR(36) NOT NULL,
         parent_id VARCHAR(36) NULL,
         title VARCHAR(255) NOT NULL,
         notes TEXT NOT NULL,
+        priority ENUM('low', 'medium', 'high', 'urgent') NOT NULL DEFAULT 'medium',
         start_date VARCHAR(10) NULL,
         start_time VARCHAR(5) NULL,
+        due_date VARCHAR(10) NULL,
+        due_time VARCHAR(5) NULL,
         duration_value DOUBLE NULL,
         duration_unit ENUM('hours', 'days') NOT NULL DEFAULT 'hours',
         repeat_frequency ENUM('none', 'daily', 'weekly', 'monthly', 'yearly') NOT NULL DEFAULT 'none',
+        repeat_interval INT NOT NULL DEFAULT 1,
         repeat_weekdays VARCHAR(64) NULL,
         repeat_month_days VARCHAR(128) NULL,
         repeat_year_month TINYINT NULL,
@@ -364,12 +441,28 @@ class MySqlStore implements DatabaseStore {
     const existingCols = new Set(colRows.map((r) => String(r.COLUMN_NAME)));
     const todoMigrations: Array<{ col: string; ddl: string }> = [
       {
+        col: 'priority',
+        ddl: "ALTER TABLE todos ADD COLUMN priority ENUM('low', 'medium', 'high', 'urgent') NOT NULL DEFAULT 'medium' AFTER notes",
+      },
+      {
+        col: 'due_date',
+        ddl: 'ALTER TABLE todos ADD COLUMN due_date VARCHAR(10) NULL AFTER start_time',
+      },
+      {
+        col: 'due_time',
+        ddl: 'ALTER TABLE todos ADD COLUMN due_time VARCHAR(5) NULL AFTER due_date',
+      },
+      {
         col: 'repeat_frequency',
         ddl: "ALTER TABLE todos ADD COLUMN repeat_frequency ENUM('none', 'daily', 'weekly', 'monthly', 'yearly') NOT NULL DEFAULT 'none' AFTER duration_unit",
       },
       {
+        col: 'repeat_interval',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_interval INT NOT NULL DEFAULT 1 AFTER repeat_frequency',
+      },
+      {
         col: 'repeat_weekdays',
-        ddl: 'ALTER TABLE todos ADD COLUMN repeat_weekdays VARCHAR(64) NULL AFTER repeat_frequency',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_weekdays VARCHAR(64) NULL AFTER repeat_interval',
       },
       {
         col: 'repeat_month_days',
@@ -572,19 +665,157 @@ class MySqlStore implements DatabaseStore {
     return userId;
   }
 
+  private async hydrateGroups(groupRows: mysql.RowDataPacket[]): Promise<UserGroup[]> {
+    if (groupRows.length === 0) return [];
+    const groupIds = groupRows.map((g) => String(g.id));
+    const placeholders = groupIds.map(() => '?').join(',');
+    const [memberRows] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT m.group_id, u.id AS user_id, u.name AS user_name, u.email AS user_email
+       FROM user_group_members m
+       INNER JOIN users u ON u.id = m.user_id
+       WHERE m.group_id IN (${placeholders})
+       ORDER BY u.name ASC`,
+      groupIds
+    );
+    const membersByGroup = new Map<string, Array<{ id: string; name: string; email: string }>>();
+    for (const mr of memberRows) {
+      const gid = String(mr.group_id);
+      const arr = membersByGroup.get(gid) || [];
+      arr.push({
+        id: String(mr.user_id),
+        name: String(mr.user_name),
+        email: String(mr.user_email),
+      });
+      membersByGroup.set(gid, arr);
+    }
+    return groupRows.map((g) => {
+      const members = membersByGroup.get(String(g.id)) || [];
+      return {
+        id: String(g.id),
+        name: String(g.name),
+        description: String(g.description || ''),
+        ownerId: String(g.owner_id),
+        ownerName: String(g.owner_name || 'User'),
+        memberIds: members.map((m) => m.id),
+        members,
+        createdAt: fromDbDate(g.created_at),
+        updatedAt: fromDbDate(g.updated_at),
+      };
+    });
+  }
+
+  async listGroupsForUser(userId: string, isAdmin: boolean): Promise<UserGroup[]> {
+    const [rows] = isAdmin
+      ? await this.pool.query<mysql.RowDataPacket[]>(
+          `SELECT g.*, u.name AS owner_name
+           FROM user_groups g
+           INNER JOIN users u ON u.id = g.owner_id
+           ORDER BY g.name ASC`
+        )
+      : await this.pool.query<mysql.RowDataPacket[]>(
+          `SELECT DISTINCT g.*, u.name AS owner_name
+           FROM user_groups g
+           INNER JOIN users u ON u.id = g.owner_id
+           LEFT JOIN user_group_members m ON m.group_id = g.id AND m.user_id = ?
+           WHERE g.owner_id = ? OR m.user_id IS NOT NULL
+           ORDER BY g.name ASC`,
+          [userId, userId]
+        );
+    return this.hydrateGroups(rows);
+  }
+
+  async getGroupById(groupId: string): Promise<UserGroup | null> {
+    const [rows] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT g.*, u.name AS owner_name
+       FROM user_groups g
+       INNER JOIN users u ON u.id = g.owner_id
+       WHERE g.id = ? LIMIT 1`,
+      [groupId]
+    );
+    const hydrated = await this.hydrateGroups(rows);
+    return hydrated[0] || null;
+  }
+
+  async createGroup(input: CreateGroupInput): Promise<UserGroup> {
+    const id = crypto.randomUUID();
+    const ts = toMySqlDatetime(nowIso());
+    await this.pool.query(
+      `INSERT INTO user_groups (id, owner_id, name, description, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [id, input.ownerId, input.name.trim(), input.description.trim(), ts, ts]
+    );
+    const uniqueMembers = Array.from(new Set(input.memberIds));
+    for (const uid of uniqueMembers) {
+      await this.pool.query(
+        `INSERT IGNORE INTO user_group_members (id, group_id, user_id) VALUES (?, ?, ?)`,
+        [crypto.randomUUID(), id, uid]
+      );
+    }
+    const created = await this.getGroupById(id);
+    if (!created) throw new Error('Failed to create group');
+    return created;
+  }
+
+  async updateGroup(groupId: string, input: UpdateGroupInput): Promise<UserGroup | null> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (input.name !== undefined) {
+      sets.push('name = ?');
+      params.push(input.name.trim());
+    }
+    if (input.description !== undefined) {
+      sets.push('description = ?');
+      params.push(input.description.trim());
+    }
+    sets.push('updated_at = ?');
+    params.push(toMySqlDatetime(nowIso()));
+    params.push(groupId);
+    await this.pool.query(`UPDATE user_groups SET ${sets.join(', ')} WHERE id = ?`, params);
+
+    if (input.memberIds !== undefined) {
+      await this.pool.query('DELETE FROM user_group_members WHERE group_id = ?', [groupId]);
+      const uniqueMembers = Array.from(new Set(input.memberIds));
+      for (const uid of uniqueMembers) {
+        await this.pool.query(
+          `INSERT IGNORE INTO user_group_members (id, group_id, user_id) VALUES (?, ?, ?)`,
+          [crypto.randomUUID(), groupId, uid]
+        );
+      }
+    }
+    return this.getGroupById(groupId);
+  }
+
+  async deleteGroup(groupId: string): Promise<boolean> {
+    const [res] = await this.pool.query<mysql.ResultSetHeader>('DELETE FROM user_groups WHERE id = ?', [groupId]);
+    return res.affectedRows > 0;
+  }
+
   async listAccessibleLists(userId: string): Promise<TaskList[]> {
     const [rows] = await this.pool.query<mysql.RowDataPacket[]>(
-      `SELECT l.*, u.name AS owner_name, s.permission AS explicit_permission
+      `SELECT l.*, u.name AS owner_name,
+              s.permission AS explicit_permission,
+              CASE
+                WHEN MAX(CASE WHEN gs.permission = 'editor' THEN 2 WHEN gs.permission = 'viewer' THEN 1 ELSE 0 END) = 2 THEN 'editor'
+                WHEN MAX(CASE WHEN gs.permission = 'editor' THEN 2 WHEN gs.permission = 'viewer' THEN 1 ELSE 0 END) = 1 THEN 'viewer'
+                ELSE NULL
+              END AS group_permission
        FROM task_lists l
        INNER JOIN users u ON u.id = l.owner_id
        LEFT JOIN task_list_shares s ON s.list_id = l.id AND s.user_id = ?
-       WHERE l.owner_id = ? OR l.share_mode = 'all_users' OR s.user_id IS NOT NULL
+       LEFT JOIN task_list_group_shares gs ON gs.list_id = l.id
+         AND EXISTS (
+           SELECT 1 FROM user_group_members gm
+           WHERE gm.group_id = gs.group_id AND gm.user_id = ?
+         )
+       WHERE l.owner_id = ? OR l.share_mode = 'all_users' OR s.user_id IS NOT NULL OR gs.id IS NOT NULL
+       GROUP BY l.id, u.name, s.permission
        ORDER BY l.created_at ASC`,
-      [userId, userId]
+      [userId, userId, userId]
     );
 
     const ownedIds = rows.filter((r) => String(r.owner_id) === userId).map((r) => String(r.id));
     const sharesByList = new Map<string, TaskListShare[]>();
+    const groupSharesByList = new Map<string, TaskListGroupShare[]>();
     if (ownedIds.length > 0) {
       const placeholders = ownedIds.map(() => '?').join(',');
       const [shareRows] = await this.pool.query<mysql.RowDataPacket[]>(
@@ -607,15 +838,48 @@ class MySqlStore implements DatabaseStore {
         });
         sharesByList.set(lid, list);
       }
+
+      const [gShareRows] = await this.pool.query<mysql.RowDataPacket[]>(
+        `SELECT gs.id, gs.list_id, gs.group_id, gs.permission, g.name AS group_name,
+                (SELECT COUNT(*) FROM user_group_members gm WHERE gm.group_id = g.id) AS member_count
+         FROM task_list_group_shares gs
+         INNER JOIN user_groups g ON g.id = gs.group_id
+         WHERE gs.list_id IN (${placeholders})`,
+        ownedIds
+      );
+      for (const gr of gShareRows) {
+        const lid = String(gr.list_id);
+        const list = groupSharesByList.get(lid) || [];
+        list.push({
+          id: String(gr.id),
+          listId: lid,
+          groupId: String(gr.group_id),
+          groupName: String(gr.group_name),
+          memberCount: Number(gr.member_count ?? 0),
+          permission: (gr.permission === 'editor' ? 'editor' : 'viewer') as SharePermission,
+        });
+        groupSharesByList.set(lid, list);
+      }
     }
 
     return rows.map((r) => {
       const isOwner = String(r.owner_id) === userId;
-      const myPermission: 'owner' | SharePermission = isOwner
-        ? 'owner'
-        : r.explicit_permission === 'editor' || r.explicit_permission === 'viewer'
-          ? (r.explicit_permission as SharePermission)
-          : ((r.all_users_permission === 'editor' ? 'editor' : 'viewer') as SharePermission);
+      let myPermission: 'owner' | SharePermission;
+      if (isOwner) {
+        myPermission = 'owner';
+      } else {
+        const candidates: SharePermission[] = [];
+        if (r.explicit_permission === 'editor' || r.explicit_permission === 'viewer') {
+          candidates.push(r.explicit_permission as SharePermission);
+        }
+        if (r.group_permission === 'editor' || r.group_permission === 'viewer') {
+          candidates.push(r.group_permission as SharePermission);
+        }
+        if (r.share_mode === 'all_users') {
+          candidates.push(r.all_users_permission === 'editor' ? 'editor' : 'viewer');
+        }
+        myPermission = candidates.includes('editor') ? 'editor' : 'viewer';
+      }
 
       return {
         id: String(r.id),
@@ -630,6 +894,7 @@ class MySqlStore implements DatabaseStore {
         updatedAt: fromDbDate(r.updated_at),
         myPermission,
         shares: isOwner ? sharesByList.get(String(r.id)) || [] : undefined,
+        groupShares: isOwner ? groupSharesByList.get(String(r.id)) || [] : undefined,
       };
     });
   }
@@ -726,6 +991,43 @@ class MySqlStore implements DatabaseStore {
     return res.affectedRows > 0;
   }
 
+  async replaceListGroupShares(
+    listId: string,
+    groupShares: Array<{ groupId: string; permission: SharePermission }>
+  ): Promise<TaskListGroupShare[]> {
+    await this.pool.query('DELETE FROM task_list_group_shares WHERE list_id = ?', [listId]);
+    for (const share of groupShares) {
+      await this.pool.query(
+        'INSERT INTO task_list_group_shares (id, list_id, group_id, permission) VALUES (?, ?, ?, ?)',
+        [crypto.randomUUID(), listId, share.groupId, share.permission]
+      );
+    }
+    const [rows] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT gs.id, gs.list_id, gs.group_id, gs.permission, g.name AS group_name,
+              (SELECT COUNT(*) FROM user_group_members gm WHERE gm.group_id = g.id) AS member_count
+       FROM task_list_group_shares gs
+       INNER JOIN user_groups g ON g.id = gs.group_id
+       WHERE gs.list_id = ?`,
+      [listId]
+    );
+    return rows.map((gr) => ({
+      id: String(gr.id),
+      listId: String(gr.list_id),
+      groupId: String(gr.group_id),
+      groupName: String(gr.group_name),
+      memberCount: Number(gr.member_count ?? 0),
+      permission: (gr.permission === 'editor' ? 'editor' : 'viewer') as SharePermission,
+    }));
+  }
+
+  async removeListGroupShare(listId: string, groupId: string): Promise<boolean> {
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM task_list_group_shares WHERE list_id = ? AND group_id = ?',
+      [listId, groupId]
+    );
+    return res.affectedRows > 0;
+  }
+
   private parseJsonArray(val: unknown): unknown[] {
     if (Array.isArray(val)) return val;
     if (typeof val === 'string' && val.trim()) {
@@ -764,11 +1066,15 @@ class MySqlStore implements DatabaseStore {
       parentId: row.parent_id ? String(row.parent_id) : null,
       title: String(row.title),
       notes: String(row.notes || ''),
+      priority: normalizePriority(row.priority),
       startDate: row.start_date ? String(row.start_date) : null,
       startTime: row.start_time ? String(row.start_time) : null,
+      dueDate: row.due_date ? String(row.due_date) : null,
+      dueTime: row.due_time ? String(row.due_time) : null,
       durationValue: row.duration_value !== null && row.duration_value !== undefined ? Number(row.duration_value) : null,
       durationUnit: (row.duration_unit === 'days' ? 'days' : 'hours') as DurationUnit,
       repeatFrequency,
+      repeatInterval: normalizeRepeatInterval(row.repeat_interval),
       repeatWeekdays: normalizeWeekdays(this.parseJsonArray(row.repeat_weekdays)),
       repeatMonthDays: normalizeMonthDays(this.parseJsonArray(row.repeat_month_days)),
       repeatYearMonth,
@@ -817,8 +1123,10 @@ class MySqlStore implements DatabaseStore {
   async createTodo(input: CreateTodoInput): Promise<TodoItem> {
     const id = input.id || crypto.randomUUID();
     const ts = toMySqlDatetime(nowIso());
+    const priority = normalizePriority(input.priority);
     const rec = normalizeRecurrenceRule({
       repeatFrequency: input.repeatFrequency,
+      repeatInterval: input.repeatInterval,
       repeatWeekdays: input.repeatWeekdays,
       repeatMonthDays: input.repeatMonthDays,
       repeatYearMonth: input.repeatYearMonth,
@@ -834,24 +1142,29 @@ class MySqlStore implements DatabaseStore {
 
     await this.pool.query(
       `INSERT INTO todos (
-        id, list_id, parent_id, title, notes, start_date, start_time,
+        id, list_id, parent_id, title, notes, priority,
+        start_date, start_time, due_date, due_time,
         duration_value, duration_unit,
-        repeat_frequency, repeat_weekdays, repeat_month_days, repeat_year_month,
+        repeat_frequency, repeat_interval, repeat_weekdays, repeat_month_days, repeat_year_month,
         repeat_year_day, repeat_year_dates, repeat_end_count, repeat_occurrence, repeat_spawned,
         completed, completed_by_user_id, completed_by_name,
         completed_at, created_by_user_id, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
       [
         id,
         input.listId,
         input.parentId,
         input.title.trim(),
         input.notes.trim(),
+        priority,
         input.startDate,
         input.startTime,
+        input.dueDate ?? null,
+        input.dueTime ?? null,
         input.durationValue,
         input.durationUnit,
         rec.repeatFrequency,
+        rec.repeatInterval,
         rec.repeatWeekdays.length ? JSON.stringify(rec.repeatWeekdays) : null,
         rec.repeatMonthDays.length ? JSON.stringify(rec.repeatMonthDays) : null,
         rec.repeatYearMonth,
@@ -886,6 +1199,10 @@ class MySqlStore implements DatabaseStore {
       sets.push('notes = ?');
       params.push(input.notes.trim());
     }
+    if (input.priority !== undefined) {
+      sets.push('priority = ?');
+      params.push(normalizePriority(input.priority));
+    }
     if (input.startDate !== undefined) {
       sets.push('start_date = ?');
       params.push(input.startDate);
@@ -893,6 +1210,14 @@ class MySqlStore implements DatabaseStore {
     if (input.startTime !== undefined) {
       sets.push('start_time = ?');
       params.push(input.startTime);
+    }
+    if (input.dueDate !== undefined) {
+      sets.push('due_date = ?');
+      params.push(input.dueDate);
+    }
+    if (input.dueTime !== undefined) {
+      sets.push('due_time = ?');
+      params.push(input.dueTime);
     }
     if (input.durationValue !== undefined) {
       sets.push('duration_value = ?');
@@ -904,6 +1229,7 @@ class MySqlStore implements DatabaseStore {
     }
     if (
       input.repeatFrequency !== undefined ||
+      input.repeatInterval !== undefined ||
       input.repeatWeekdays !== undefined ||
       input.repeatMonthDays !== undefined ||
       input.repeatYearMonth !== undefined ||
@@ -914,6 +1240,7 @@ class MySqlStore implements DatabaseStore {
       const existing = await this.getTodoById(todoId);
       const rec = normalizeRecurrenceRule({
         repeatFrequency: input.repeatFrequency !== undefined ? input.repeatFrequency : existing?.repeatFrequency,
+        repeatInterval: input.repeatInterval !== undefined ? input.repeatInterval : existing?.repeatInterval,
         repeatWeekdays: input.repeatWeekdays !== undefined ? input.repeatWeekdays : existing?.repeatWeekdays,
         repeatMonthDays: input.repeatMonthDays !== undefined ? input.repeatMonthDays : existing?.repeatMonthDays,
         repeatYearMonth: input.repeatYearMonth !== undefined ? input.repeatYearMonth : existing?.repeatYearMonth,
@@ -923,6 +1250,8 @@ class MySqlStore implements DatabaseStore {
       });
       sets.push('repeat_frequency = ?');
       params.push(rec.repeatFrequency);
+      sets.push('repeat_interval = ?');
+      params.push(rec.repeatInterval);
       sets.push('repeat_weekdays = ?');
       params.push(rec.repeatWeekdays.length ? JSON.stringify(rec.repeatWeekdays) : null);
       sets.push('repeat_month_days = ?');
@@ -971,17 +1300,22 @@ class MySqlStore implements DatabaseStore {
 
       if (spawn) {
         const nextDate = computeNextRepeatDate(existing);
+        const nextDueDate = computeNextDeadlineDate(existing.startDate, existing.dueDate, nextDate);
         nextTodo = await this.createTodo({
           id: nextTodoId,
           listId: existing.listId,
           parentId: existing.parentId,
           title: existing.title,
           notes: existing.notes,
+          priority: existing.priority,
           startDate: nextDate,
           startTime: existing.startTime,
+          dueDate: nextDueDate,
+          dueTime: existing.dueTime,
           durationValue: existing.durationValue,
           durationUnit: existing.durationUnit,
           repeatFrequency: existing.repeatFrequency,
+          repeatInterval: existing.repeatInterval,
           repeatWeekdays: existing.repeatWeekdays,
           repeatMonthDays: existing.repeatMonthDays,
           repeatYearMonth: existing.repeatYearMonth,
@@ -1036,6 +1370,19 @@ interface LocalStoreData {
   users: StoredUser[];
   sessions: StoredSession[];
   passwordResetTokens: StoredResetToken[];
+  userGroups: Array<{
+    id: string;
+    ownerId: string;
+    name: string;
+    description: string;
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  userGroupMembers: Array<{
+    id: string;
+    groupId: string;
+    userId: string;
+  }>;
   taskLists: Array<{
     id: string;
     ownerId: string;
@@ -1053,6 +1400,12 @@ interface LocalStoreData {
     userId: string;
     permission: SharePermission;
   }>;
+  taskListGroupShares: Array<{
+    id: string;
+    listId: string;
+    groupId: string;
+    permission: SharePermission;
+  }>;
   todos: TodoItem[];
 }
 
@@ -1064,8 +1417,11 @@ class LocalFileStore implements DatabaseStore {
     users: [],
     sessions: [],
     passwordResetTokens: [],
+    userGroups: [],
+    userGroupMembers: [],
     taskLists: [],
     taskListShares: [],
+    taskListGroupShares: [],
     todos: [],
   };
 
@@ -1084,8 +1440,11 @@ class LocalFileStore implements DatabaseStore {
           users: parsed.users || [],
           sessions: parsed.sessions || [],
           passwordResetTokens: parsed.passwordResetTokens || [],
+          userGroups: parsed.userGroups || [],
+          userGroupMembers: parsed.userGroupMembers || [],
           taskLists: parsed.taskLists || [],
           taskListShares: parsed.taskListShares || [],
+          taskListGroupShares: parsed.taskListGroupShares || [],
           todos: parsed.todos || [],
         };
       } catch {
@@ -1241,22 +1600,129 @@ class LocalFileStore implements DatabaseStore {
     return row.userId;
   }
 
+  private hydrateLocalGroup(g: LocalStoreData['userGroups'][number]): UserGroup {
+    const userById = new Map(this.data.users.map((u) => [u.id, u]));
+    const owner = userById.get(g.ownerId);
+    const members = this.data.userGroupMembers
+      .filter((m) => m.groupId === g.id)
+      .map((m) => userById.get(m.userId))
+      .filter((u): u is StoredUser => Boolean(u))
+      .map((u) => ({ id: u.id, name: u.name, email: u.email }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      id: g.id,
+      name: g.name,
+      description: g.description,
+      ownerId: g.ownerId,
+      ownerName: owner?.name || 'User',
+      memberIds: members.map((m) => m.id),
+      members,
+      createdAt: g.createdAt,
+      updatedAt: g.updatedAt,
+    };
+  }
+
+  async listGroupsForUser(userId: string, isAdmin: boolean): Promise<UserGroup[]> {
+    return this.data.userGroups
+      .filter((g) => {
+        if (isAdmin || g.ownerId === userId) return true;
+        return this.data.userGroupMembers.some((m) => m.groupId === g.id && m.userId === userId);
+      })
+      .map((g) => this.hydrateLocalGroup(g))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async getGroupById(groupId: string): Promise<UserGroup | null> {
+    const g = this.data.userGroups.find((x) => x.id === groupId);
+    return g ? this.hydrateLocalGroup(g) : null;
+  }
+
+  async createGroup(input: CreateGroupInput): Promise<UserGroup> {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.data.userGroups.push({
+      id,
+      ownerId: input.ownerId,
+      name: input.name.trim(),
+      description: input.description.trim(),
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const uniqueMembers = Array.from(new Set(input.memberIds));
+    for (const uid of uniqueMembers) {
+      this.data.userGroupMembers.push({
+        id: crypto.randomUUID(),
+        groupId: id,
+        userId: uid,
+      });
+    }
+    this.save();
+    return (await this.getGroupById(id))!;
+  }
+
+  async updateGroup(groupId: string, input: UpdateGroupInput): Promise<UserGroup | null> {
+    const g = this.data.userGroups.find((x) => x.id === groupId);
+    if (!g) return null;
+    if (input.name !== undefined) g.name = input.name.trim();
+    if (input.description !== undefined) g.description = input.description.trim();
+    if (input.memberIds !== undefined) {
+      this.data.userGroupMembers = this.data.userGroupMembers.filter((m) => m.groupId !== groupId);
+      const uniqueMembers = Array.from(new Set(input.memberIds));
+      for (const uid of uniqueMembers) {
+        this.data.userGroupMembers.push({
+          id: crypto.randomUUID(),
+          groupId,
+          userId: uid,
+        });
+      }
+    }
+    g.updatedAt = nowIso();
+    this.save();
+    return this.getGroupById(groupId);
+  }
+
+  async deleteGroup(groupId: string): Promise<boolean> {
+    const before = this.data.userGroups.length;
+    this.data.userGroups = this.data.userGroups.filter((g) => g.id !== groupId);
+    if (this.data.userGroups.length === before) return false;
+    this.data.userGroupMembers = this.data.userGroupMembers.filter((m) => m.groupId !== groupId);
+    this.data.taskListGroupShares = this.data.taskListGroupShares.filter((s) => s.groupId !== groupId);
+    this.save();
+    return true;
+  }
+
   async listAccessibleLists(userId: string): Promise<TaskList[]> {
     const userById = new Map(this.data.users.map((u) => [u.id, u]));
+    const groupById = new Map(this.data.userGroups.map((g) => [g.id, g]));
+    const myGroupIds = new Set(
+      this.data.userGroupMembers.filter((m) => m.userId === userId).map((m) => m.groupId)
+    );
     const out: TaskList[] = [];
 
     for (const l of this.data.taskLists) {
       const isOwner = l.ownerId === userId;
       const explicitShare = this.data.taskListShares.find((s) => s.listId === l.id && s.userId === userId);
-      const accessible = isOwner || l.shareMode === 'all_users' || Boolean(explicitShare);
+      const matchingGroupShares = this.data.taskListGroupShares.filter(
+        (gs) => gs.listId === l.id && myGroupIds.has(gs.groupId)
+      );
+      const accessible =
+        isOwner ||
+        l.shareMode === 'all_users' ||
+        Boolean(explicitShare) ||
+        matchingGroupShares.length > 0;
       if (!accessible) continue;
 
       const owner = userById.get(l.ownerId);
-      const myPermission: 'owner' | SharePermission = isOwner
-        ? 'owner'
-        : explicitShare
-          ? explicitShare.permission
-          : l.allUsersPermission;
+      let myPermission: 'owner' | SharePermission;
+      if (isOwner) {
+        myPermission = 'owner';
+      } else {
+        const candidates: SharePermission[] = [];
+        if (explicitShare) candidates.push(explicitShare.permission);
+        for (const gs of matchingGroupShares) candidates.push(gs.permission);
+        if (l.shareMode === 'all_users') candidates.push(l.allUsersPermission);
+        myPermission = candidates.includes('editor') ? 'editor' : 'viewer';
+      }
 
       const shares: TaskListShare[] | undefined = isOwner
         ? this.data.taskListShares
@@ -1274,6 +1740,23 @@ class LocalFileStore implements DatabaseStore {
             })
         : undefined;
 
+      const groupShares: TaskListGroupShare[] | undefined = isOwner
+        ? this.data.taskListGroupShares
+            .filter((gs) => gs.listId === l.id)
+            .map((gs) => {
+              const g = groupById.get(gs.groupId);
+              const memberCount = this.data.userGroupMembers.filter((m) => m.groupId === gs.groupId).length;
+              return {
+                id: gs.id,
+                listId: gs.listId,
+                groupId: gs.groupId,
+                groupName: g?.name || 'Group',
+                memberCount,
+                permission: gs.permission,
+              };
+            })
+        : undefined;
+
       out.push({
         id: l.id,
         ownerId: l.ownerId,
@@ -1287,6 +1770,7 @@ class LocalFileStore implements DatabaseStore {
         updatedAt: l.updatedAt,
         myPermission,
         shares,
+        groupShares,
       });
     }
     return out;
@@ -1335,6 +1819,7 @@ class LocalFileStore implements DatabaseStore {
     this.data.taskLists = this.data.taskLists.filter((l) => l.id !== listId);
     if (this.data.taskLists.length === before) return false;
     this.data.taskListShares = this.data.taskListShares.filter((s) => s.listId !== listId);
+    this.data.taskListGroupShares = this.data.taskListGroupShares.filter((s) => s.listId !== listId);
     this.data.todos = this.data.todos.filter((t) => t.listId !== listId);
     this.save();
     return true;
@@ -1380,6 +1865,47 @@ class LocalFileStore implements DatabaseStore {
     return true;
   }
 
+  async replaceListGroupShares(
+    listId: string,
+    groupShares: Array<{ groupId: string; permission: SharePermission }>
+  ): Promise<TaskListGroupShare[]> {
+    this.data.taskListGroupShares = this.data.taskListGroupShares.filter((s) => s.listId !== listId);
+    for (const share of groupShares) {
+      this.data.taskListGroupShares.push({
+        id: crypto.randomUUID(),
+        listId,
+        groupId: share.groupId,
+        permission: share.permission,
+      });
+    }
+    this.save();
+    const groupById = new Map(this.data.userGroups.map((g) => [g.id, g]));
+    return this.data.taskListGroupShares
+      .filter((s) => s.listId === listId)
+      .map((s) => {
+        const g = groupById.get(s.groupId);
+        const memberCount = this.data.userGroupMembers.filter((m) => m.groupId === s.groupId).length;
+        return {
+          id: s.id,
+          listId: s.listId,
+          groupId: s.groupId,
+          groupName: g?.name || 'Group',
+          memberCount,
+          permission: s.permission,
+        };
+      });
+  }
+
+  async removeListGroupShare(listId: string, groupId: string): Promise<boolean> {
+    const before = this.data.taskListGroupShares.length;
+    this.data.taskListGroupShares = this.data.taskListGroupShares.filter(
+      (s) => !(s.listId === listId && s.groupId === groupId)
+    );
+    if (this.data.taskListGroupShares.length === before) return false;
+    this.save();
+    return true;
+  }
+
   private normalizeLocalTodo(t: TodoItem, creatorName: string | null): TodoItem {
     const rawFreq = t.repeatFrequency;
     const repeatFrequency: RepeatFrequency =
@@ -1393,7 +1919,11 @@ class LocalFileStore implements DatabaseStore {
       t.repeatYearDay ?? (repeatYearDates[0] ? Number(repeatYearDates[0].split('-')[1]) : null);
     return {
       ...t,
+      priority: normalizePriority(t.priority),
+      dueDate: t.dueDate ?? null,
+      dueTime: t.dueTime ?? null,
       repeatFrequency,
+      repeatInterval: normalizeRepeatInterval(t.repeatInterval),
       repeatWeekdays: normalizeWeekdays(t.repeatWeekdays),
       repeatMonthDays: normalizeMonthDays(t.repeatMonthDays),
       repeatYearMonth,
@@ -1427,6 +1957,7 @@ class LocalFileStore implements DatabaseStore {
     const ts = nowIso();
     const rec = normalizeRecurrenceRule({
       repeatFrequency: input.repeatFrequency,
+      repeatInterval: input.repeatInterval,
       repeatWeekdays: input.repeatWeekdays,
       repeatMonthDays: input.repeatMonthDays,
       repeatYearMonth: input.repeatYearMonth,
@@ -1440,11 +1971,15 @@ class LocalFileStore implements DatabaseStore {
       parentId: input.parentId,
       title: input.title.trim(),
       notes: input.notes.trim(),
+      priority: normalizePriority(input.priority),
       startDate: input.startDate,
       startTime: input.startTime,
+      dueDate: input.dueDate ?? null,
+      dueTime: input.dueTime ?? null,
       durationValue: input.durationValue,
       durationUnit: input.durationUnit,
       repeatFrequency: rec.repeatFrequency,
+      repeatInterval: rec.repeatInterval,
       repeatWeekdays: rec.repeatWeekdays,
       repeatMonthDays: rec.repeatMonthDays,
       repeatYearMonth: rec.repeatYearMonth,
@@ -1474,12 +2009,16 @@ class LocalFileStore implements DatabaseStore {
     if (input.parentId !== undefined) t.parentId = input.parentId;
     if (input.title !== undefined) t.title = input.title.trim();
     if (input.notes !== undefined) t.notes = input.notes.trim();
+    if (input.priority !== undefined) t.priority = normalizePriority(input.priority);
     if (input.startDate !== undefined) t.startDate = input.startDate;
     if (input.startTime !== undefined) t.startTime = input.startTime;
+    if (input.dueDate !== undefined) t.dueDate = input.dueDate;
+    if (input.dueTime !== undefined) t.dueTime = input.dueTime;
     if (input.durationValue !== undefined) t.durationValue = input.durationValue;
     if (input.durationUnit !== undefined) t.durationUnit = input.durationUnit;
     if (
       input.repeatFrequency !== undefined ||
+      input.repeatInterval !== undefined ||
       input.repeatWeekdays !== undefined ||
       input.repeatMonthDays !== undefined ||
       input.repeatYearMonth !== undefined ||
@@ -1489,6 +2028,7 @@ class LocalFileStore implements DatabaseStore {
     ) {
       const rec = normalizeRecurrenceRule({
         repeatFrequency: input.repeatFrequency !== undefined ? input.repeatFrequency : t.repeatFrequency,
+        repeatInterval: input.repeatInterval !== undefined ? input.repeatInterval : t.repeatInterval,
         repeatWeekdays: input.repeatWeekdays !== undefined ? input.repeatWeekdays : t.repeatWeekdays,
         repeatMonthDays: input.repeatMonthDays !== undefined ? input.repeatMonthDays : t.repeatMonthDays,
         repeatYearMonth: input.repeatYearMonth !== undefined ? input.repeatYearMonth : t.repeatYearMonth,
@@ -1497,6 +2037,7 @@ class LocalFileStore implements DatabaseStore {
         repeatEndCount: input.repeatEndCount !== undefined ? input.repeatEndCount : t.repeatEndCount,
       });
       t.repeatFrequency = rec.repeatFrequency;
+      t.repeatInterval = rec.repeatInterval;
       t.repeatWeekdays = rec.repeatWeekdays;
       t.repeatMonthDays = rec.repeatMonthDays;
       t.repeatYearMonth = rec.repeatYearMonth;
@@ -1534,17 +2075,22 @@ class LocalFileStore implements DatabaseStore {
 
       if (spawn) {
         const nextDate = computeNextRepeatDate(normalized);
+        const nextDueDate = computeNextDeadlineDate(normalized.startDate, normalized.dueDate, nextDate);
         nextTodo = await this.createTodo({
           id: nextTodoId,
           listId: normalized.listId,
           parentId: normalized.parentId,
           title: normalized.title,
           notes: normalized.notes,
+          priority: normalized.priority,
           startDate: nextDate,
           startTime: normalized.startTime,
+          dueDate: nextDueDate,
+          dueTime: normalized.dueTime,
           durationValue: normalized.durationValue,
           durationUnit: normalized.durationUnit,
           repeatFrequency: normalized.repeatFrequency,
+          repeatInterval: normalized.repeatInterval,
           repeatWeekdays: normalized.repeatWeekdays,
           repeatMonthDays: normalized.repeatMonthDays,
           repeatYearMonth: normalized.repeatYearMonth,

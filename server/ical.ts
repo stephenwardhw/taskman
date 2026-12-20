@@ -1,10 +1,19 @@
-import type { TaskList, TodoItem, TodoTreeNode, UserPublic } from '../src/types/taskman.ts';
+import type { TaskList, TaskPriority, TodoItem, TodoTreeNode, UserPublic } from '../src/types/taskman.ts';
 import {
   computeNextRepeatDate,
   formatRepeatSummary,
+  normalizeRepeatInterval,
   parseYearScheduleEntries,
 } from '../src/utils/recurrence.ts';
-import { buildTodoTree } from '../src/utils/taskTree.ts';
+import { buildTodoTree, getPriorityMeta, normalizePriority } from '../src/utils/taskTree.ts';
+
+function priorityToIcs(priority: TaskPriority | undefined): number {
+  const norm = normalizePriority(priority);
+  if (norm === 'urgent') return 1;
+  if (norm === 'high') return 3;
+  if (norm === 'low') return 9;
+  return 5;
+}
 
 function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): string[] {
   if (!todo.startDate || todo.repeatFrequency === 'none' || todo.repeatSpawned) {
@@ -20,6 +29,8 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
     remainingCount = Math.max(1, remainingCount);
   }
 
+  const interval = normalizeRepeatInterval(todo.repeatInterval);
+
   if (todo.repeatFrequency === 'yearly') {
     const entries = parseYearScheduleEntries(
       todo.repeatYearDates || [],
@@ -29,7 +40,9 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
 
     if (entries.length === 1) {
       const entry = entries[0];
-      const parts = ['FREQ=YEARLY', `BYMONTH=${entry.month}`];
+      const parts = ['FREQ=YEARLY'];
+      if (interval > 1) parts.push(`INTERVAL=${interval}`);
+      parts.push(`BYMONTH=${entry.month}`);
       if (entry.kind === 'weekday') {
         parts.push(`BYDAY=${entry.ordinal}${entry.weekday}`);
       } else {
@@ -50,11 +63,10 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
         const uniqueMonths = Array.from(new Set(dateEntries.map((p) => p.month))).sort((a, b) => a - b);
         const uniqueDays = Array.from(new Set(dateEntries.map((p) => p.day))).sort((a, b) => a - b);
         if (uniqueMonths.length === 1 || uniqueDays.length === 1) {
-          const parts = [
-            'FREQ=YEARLY',
-            `BYMONTH=${uniqueMonths.join(',')}`,
-            `BYMONTHDAY=${uniqueDays.join(',')}`,
-          ];
+          const parts = ['FREQ=YEARLY'];
+          if (interval > 1) parts.push(`INTERVAL=${interval}`);
+          parts.push(`BYMONTH=${uniqueMonths.join(',')}`);
+          parts.push(`BYMONTHDAY=${uniqueDays.join(',')}`);
           if (remainingCount !== null) {
             parts.push(`COUNT=${remainingCount}`);
           }
@@ -65,11 +77,10 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
         const uniqueMonths = Array.from(new Set(wdEntries.map((p) => p.month))).sort((a, b) => a - b);
         const uniqueByDays = Array.from(new Set(wdEntries.map((p) => `${p.ordinal}${p.weekday}`)));
         if (uniqueMonths.length === 1 || uniqueByDays.length === 1) {
-          const parts = [
-            'FREQ=YEARLY',
-            `BYMONTH=${uniqueMonths.join(',')}`,
-            `BYDAY=${uniqueByDays.join(',')}`,
-          ];
+          const parts = ['FREQ=YEARLY'];
+          if (interval > 1) parts.push(`INTERVAL=${interval}`);
+          parts.push(`BYMONTH=${uniqueMonths.join(',')}`);
+          parts.push(`BYDAY=${uniqueByDays.join(',')}`);
           if (remainingCount !== null) {
             parts.push(`COUNT=${remainingCount}`);
           }
@@ -100,6 +111,9 @@ function buildIcsRecurrenceLines(todo: TodoItem, timeSuffix: string | null): str
   }
 
   const parts: string[] = [`FREQ=${todo.repeatFrequency.toUpperCase()}`];
+  if (interval > 1) {
+    parts.push(`INTERVAL=${interval}`);
+  }
   if (todo.repeatFrequency === 'weekly' && todo.repeatWeekdays.length > 0) {
     parts.push(`BYDAY=${todo.repeatWeekdays.join(',')}`);
   } else if (todo.repeatFrequency === 'monthly' && todo.repeatMonthDays.length > 0) {
@@ -222,7 +236,9 @@ export function buildUserIcsFeed(
   ];
 
   for (const todo of todos) {
-    if (!todo.startDate || todo.completed) continue;
+    if ((!todo.startDate && !todo.dueDate) || todo.completed) continue;
+    const effectiveStartDate = todo.startDate || todo.dueDate!;
+    const effectiveStartTime = todo.startDate ? todo.startTime : todo.dueTime;
     const list = listById.get(todo.listId);
     const listTitle = list ? list.title : 'Tasks';
     const treeNode = treeNodeById.get(todo.id);
@@ -230,15 +246,17 @@ export function buildUserIcsFeed(
     const updatedIso = todo.updatedAt || todo.createdAt;
     const stamp = formatUtcStamp(updatedIso);
     const sequence = computeSequence(updatedIso);
+    const icsPriority = priorityToIcs(todo.priority);
+    const priorityMeta = getPriorityMeta(todo.priority);
 
     let dtStartLine = '';
     let dtEndLine = '';
     let dueLine = '';
     let timeSuffix: string | null = null;
 
-    if (todo.startTime) {
-      const [y, m, d] = todo.startDate.split('-').map(Number);
-      const [hh, mm] = todo.startTime.split(':').map(Number);
+    if (effectiveStartTime) {
+      const [y, m, d] = effectiveStartDate.split('-').map(Number);
+      const [hh, mm] = effectiveStartTime.split(':').map(Number);
       const startDt = new Date(y, m - 1, d, hh || 0, mm || 0, 0);
       const hours =
         todo.durationValue && todo.durationValue > 0
@@ -259,17 +277,32 @@ export function buildUserIcsFeed(
             ? Math.max(1, Math.ceil(todo.durationValue))
             : Math.max(1, Math.ceil(todo.durationValue / 24))
           : 1;
-      dtStartLine = `DTSTART;VALUE=DATE:${formatDateCompact(todo.startDate)}`;
-      dtEndLine = `DTEND;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`;
-      dueLine = `DUE;VALUE=DATE:${addDaysToDate(todo.startDate, days)}`;
+      dtStartLine = `DTSTART;VALUE=DATE:${formatDateCompact(effectiveStartDate)}`;
+      dtEndLine = `DTEND;VALUE=DATE:${addDaysToDate(effectiveStartDate, days)}`;
+      dueLine = `DUE;VALUE=DATE:${addDaysToDate(effectiveStartDate, days)}`;
     }
 
-    const recurrenceLines = buildIcsRecurrenceLines(todo, timeSuffix);
+    if (todo.dueDate) {
+      if (todo.dueTime) {
+        const [dy, dm, dd] = todo.dueDate.split('-').map(Number);
+        const [dhh, dmm] = todo.dueTime.split(':').map(Number);
+        const dueDt = new Date(dy, dm - 1, dd, dhh || 0, dmm || 0, 0);
+        dueLine = `DUE:${formatLocalDateTime(dueDt)}`;
+      } else {
+        dueLine = `DUE;VALUE=DATE:${formatDateCompact(todo.dueDate)}`;
+      }
+    }
+
+    const recurrenceLines = todo.startDate ? buildIcsRecurrenceLines(todo, timeSuffix) : [];
 
     const descParts: string[] = [
       `List: ${listTitle}`,
       `Status: ${todo.completed ? 'Completed' : 'Active'}`,
+      `Priority: ${priorityMeta.label}`,
     ];
+    if (todo.dueDate) {
+      descParts.push(`Deadline: ${todo.dueDate}${todo.dueTime ? ` ${todo.dueTime}` : ''}`);
+    }
     const hierarchy = buildPath(todo);
     if (hierarchy && hierarchy !== todo.title) {
       descParts.push(`Path: ${hierarchy}`);
@@ -310,6 +343,7 @@ export function buildUserIcsFeed(
     lines.push(`SUMMARY:${escapeIcsText(`${todo.completed ? '[Done] ' : ''}${todo.title}`)}`);
     lines.push(`DESCRIPTION:${escapedDesc}`);
     lines.push(`CATEGORIES:${escapedCategory}`);
+    lines.push(`PRIORITY:${icsPriority}`);
     lines.push(`STATUS:${todo.completed ? 'CANCELLED' : 'CONFIRMED'}`);
     lines.push(`TRANSP:${todo.completed ? 'TRANSPARENT' : 'OPAQUE'}`);
     lines.push('END:VEVENT');
@@ -328,6 +362,7 @@ export function buildUserIcsFeed(
     lines.push(`SUMMARY:${escapeIcsText(todo.title)}`);
     lines.push(`DESCRIPTION:${escapedDesc}`);
     lines.push(`CATEGORIES:${escapedCategory}`);
+    lines.push(`PRIORITY:${icsPriority}`);
     lines.push(`STATUS:${todo.completed ? 'COMPLETED' : 'NEEDS-ACTION'}`);
     lines.push(`PERCENT-COMPLETE:${percentComplete}`);
     if (todo.completed) {

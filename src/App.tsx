@@ -16,6 +16,7 @@ import {
   Search,
   Settings,
   Shield,
+  User,
   Users,
   WifiOff,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ import { AdminConsole } from './components/AdminConsole.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { CalendarModal } from './components/CalendarModal.tsx';
 import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog.tsx';
+import { GroupsModal } from './components/GroupsModal.tsx';
 import { ListModal } from './components/ListModal.tsx';
 import { OverviewPage } from './components/OverviewPage.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
@@ -36,9 +38,11 @@ import type {
   ShareMode,
   SharePermission,
   TaskList,
+  TaskListGroupShare,
   TaskListShare,
   TodoItem,
   TodoTreeNode,
+  UserGroup,
   UserPublic,
 } from './types/taskman.ts';
 import {
@@ -48,7 +52,11 @@ import {
   syncPendingOperations,
 } from './utils/offlineSync.ts';
 import type { OfflineOperation } from './utils/offlineSync.ts';
-import { computeNextRepeatDate, shouldSpawnNextOccurrence } from './utils/recurrence.ts';
+import {
+  computeNextDeadlineDate,
+  computeNextRepeatDate,
+  shouldSpawnNextOccurrence,
+} from './utils/recurrence.ts';
 import { buildTodoTree, filterTodoTree, formatDurationHours } from './utils/taskTree.ts';
 import type { TaskFilterStatus } from './utils/taskTree.ts';
 
@@ -101,9 +109,11 @@ export default function App() {
 
   const [lists, setLists] = useState<TaskList[]>([]);
   const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [groups, setGroups] = useState<UserGroup[]>([]);
   const [directory, setDirectory] = useState<DirectoryUser[]>([]);
   const [pendingOps, setPendingOps] = useState<OfflineOperation[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
@@ -119,12 +129,18 @@ export default function App() {
 
   const [listModalOpen, setListModalOpen] = useState(false);
   const [editingList, setEditingList] = useState<TaskList | null>(null);
+  const [groupsModalOpen, setGroupsModalOpen] = useState(false);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
 
   // Database deletion confirmation dialogs
   const [deleteTodoTarget, setDeleteTodoTarget] = useState<TodoTreeNode | null>(null);
   const [deleteListTarget, setDeleteListTarget] = useState<TaskList | null>(null);
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<UserGroup | null>(null);
   const [deleteCollabTarget, setDeleteCollabTarget] = useState<{ listId: string; share: TaskListShare } | null>(null);
+  const [deleteGroupShareTarget, setDeleteGroupShareTarget] = useState<{
+    listId: string;
+    groupShare: TaskListGroupShare;
+  } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   const cachedSnapshot = useMemo(() => loadOfflineSnapshot(currentUser?.id), [currentUser?.id]);
@@ -154,6 +170,7 @@ export default function App() {
           setCurrentUser(snap.user);
           setLists(snap.lists);
           setTodos(snap.todos);
+          setGroups(snap.groups || []);
           setPendingOps(snap.pendingOps);
           setSelectedListId(snap.lists[0]?.id || null);
           setSessionAuthenticated(false);
@@ -193,19 +210,22 @@ export default function App() {
       user: currentUser,
       lists,
       todos,
+      groups,
       pendingOps,
       lastSyncedAt: new Date().toISOString(),
     });
-  }, [currentUser, lists, todos, pendingOps]);
+  }, [currentUser, lists, todos, groups, pendingOps]);
 
   const refreshWorkspace = useCallback(async () => {
     if (!sessionAuthenticated || !isOnline) return;
     setWorkspaceError(null);
+    setRefreshing(true);
     try {
-      const [listsRes, todosRes, dirRes] = await Promise.all([
+      const [listsRes, todosRes, dirRes, groupsRes] = await Promise.all([
         apiFetch('/api/lists'),
         apiFetch('/api/todos'),
         apiFetch('/api/users/directory'),
+        apiFetch('/api/groups'),
       ]);
       if (listsRes.status === 401) {
         setAuthToken(null);
@@ -219,16 +239,20 @@ export default function App() {
       const listsJson = (await listsRes.json()) as { lists: TaskList[] };
       const todosJson = (await todosRes.json()) as { todos: TodoItem[] };
       const dirJson = dirRes.ok ? ((await dirRes.json()) as { users: DirectoryUser[] }) : { users: [] };
+      const groupsJson = groupsRes.ok ? ((await groupsRes.json()) as { groups: UserGroup[] }) : { groups: [] };
 
       setLists(listsJson.lists);
       setTodos(todosJson.todos);
       setDirectory(dirJson.users);
+      setGroups(groupsJson.groups);
       setSelectedListId((prev) => {
         if (prev && listsJson.lists.some((l) => l.id === prev)) return prev;
         return listsJson.lists[0]?.id || null;
       });
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Unable to sync with server.');
+    } finally {
+      setRefreshing(false);
     }
   }, [sessionAuthenticated, isOnline, apiFetch]);
 
@@ -286,6 +310,7 @@ export default function App() {
     setCurrentUser(snap.user);
     setLists(snap.lists);
     setTodos(snap.todos);
+    setGroups(snap.groups || []);
     setPendingOps(snap.pendingOps);
     setSelectedListId(snap.lists[0]?.id || null);
     setSessionAuthenticated(false);
@@ -307,6 +332,7 @@ export default function App() {
     setOfflineModeActive(false);
     setLists([]);
     setTodos([]);
+    setGroups([]);
     setPendingOps([]);
     setSelectedListId(null);
   };
@@ -402,11 +428,15 @@ export default function App() {
         parentId: payload.parentId,
         title: payload.title,
         notes: payload.notes,
+        priority: payload.priority,
         startDate: payload.startDate,
         startTime: payload.startTime,
+        dueDate: payload.dueDate,
+        dueTime: payload.dueTime,
         durationValue: payload.durationValue,
         durationUnit: payload.durationUnit,
         repeatFrequency: payload.repeatFrequency,
+        repeatInterval: payload.repeatInterval,
         repeatWeekdays: payload.repeatWeekdays,
         repeatMonthDays: payload.repeatMonthDays,
         repeatYearMonth: payload.repeatYearMonth,
@@ -463,10 +493,13 @@ export default function App() {
           : t
       );
       if (shouldSpawn && nextTodoId) {
+        const nextStartDate = computeNextRepeatDate(node);
+        const nextDueDate = computeNextDeadlineDate(node.startDate, node.dueDate, nextStartDate);
         updated.push({
           ...node,
           id: nextTodoId,
-          startDate: computeNextRepeatDate(node),
+          startDate: nextStartDate,
+          dueDate: nextDueDate,
           repeatOccurrence: node.repeatOccurrence + 1,
           repeatSpawned: false,
           completed: false,
@@ -551,6 +584,7 @@ export default function App() {
     shareMode: ShareMode;
     allUsersPermission: SharePermission;
     shares: Array<{ userId: string; permission: SharePermission }>;
+    groupShares: Array<{ groupId: string; permission: SharePermission }>;
   }) => {
     if (!currentUser) return;
 
@@ -572,11 +606,15 @@ export default function App() {
         if (payload.shareMode === 'shared_users') {
           const shareRes = await apiFetch(`/api/lists/${editingList.id}/shares`, {
             method: 'PUT',
-            body: JSON.stringify({ shares: payload.shares }),
+            body: JSON.stringify({ shares: payload.shares, groupShares: payload.groupShares }),
           });
           if (shareRes.ok) {
-            const shareJson = (await shareRes.json()) as { shares: TaskListShare[] };
+            const shareJson = (await shareRes.json()) as {
+              shares: TaskListShare[];
+              groupShares: TaskListGroupShare[];
+            };
             data.list.shares = shareJson.shares;
+            data.list.groupShares = shareJson.groupShares;
           }
         }
         setLists((prev) => prev.map((l) => (l.id === editingList.id ? data.list : l)));
@@ -736,6 +774,97 @@ export default function App() {
     }
   };
 
+  const groupShareResolveRef = React.useRef<(() => void) | null>(null);
+  const handleRequestRemoveGroupShare = (listId: string, groupShare: TaskListGroupShare): Promise<void> => {
+    return new Promise((resolve) => {
+      setDeleteGroupShareTarget({ listId, groupShare });
+      groupShareResolveRef.current = resolve;
+    });
+  };
+
+  const handleConfirmRemoveGroupShare = async () => {
+    if (!deleteGroupShareTarget) return;
+    setDeleteBusy(true);
+    try {
+      const res = await apiFetch(
+        `/api/lists/${deleteGroupShareTarget.listId}/group-shares/${deleteGroupShareTarget.groupShare.groupId}`,
+        { method: 'DELETE' }
+      );
+      if (res.ok) {
+        setLists((prev) =>
+          prev.map((l) =>
+            l.id === deleteGroupShareTarget.listId
+              ? {
+                  ...l,
+                  groupShares: (l.groupShares || []).filter(
+                    (gs) => gs.groupId !== deleteGroupShareTarget.groupShare.groupId
+                  ),
+                }
+              : l
+          )
+        );
+        groupShareResolveRef.current?.();
+      }
+    } finally {
+      groupShareResolveRef.current = null;
+      setDeleteGroupShareTarget(null);
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleSaveGroup = async (payload: {
+    id?: string;
+    name: string;
+    description: string;
+    memberIds: string[];
+  }) => {
+    if (payload.id) {
+      const res = await apiFetch(`/api/groups/${payload.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: payload.name,
+          description: payload.description,
+          memberIds: payload.memberIds,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update group.');
+      setGroups((prev) => prev.map((g) => (g.id === payload.id ? data.group : g)));
+      await refreshWorkspace();
+    } else {
+      const res = await apiFetch('/api/groups', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: payload.name,
+          description: payload.description,
+          memberIds: payload.memberIds,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create group.');
+      setGroups((prev) => [...prev, data.group]);
+    }
+  };
+
+  const handleConfirmDeleteGroup = async () => {
+    if (!deleteGroupTarget) return;
+    setDeleteBusy(true);
+    try {
+      const res = await apiFetch(`/api/groups/${deleteGroupTarget.id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error || 'Failed to delete group.');
+      }
+      setGroups((prev) => prev.filter((g) => g.id !== deleteGroupTarget.id));
+      setDeleteGroupTarget(null);
+      await refreshWorkspace();
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Delete failed.');
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const handleRotateIcalToken = async () => {
     if (!isOnline || !sessionAuthenticated) return;
     const res = await apiFetch('/api/auth/rotate-ical-token', { method: 'POST' });
@@ -824,6 +953,7 @@ export default function App() {
                 {myLists.map((list) => {
                   const count = todos.filter((t) => t.listId === list.id && !t.completed).length;
                   const active = viewSection === 'tasks' && activeList?.id === list.id;
+                  const isSharedOut = list.shareMode !== 'private';
                   return (
                     <button
                       key={list.id}
@@ -840,7 +970,14 @@ export default function App() {
                         <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
                         <span className="truncate">{list.title}</span>
                       </span>
-                      <span className="font-mono text-xs text-slate-400 tabular-nums shrink-0">{count}</span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {isSharedOut && (
+                          <span title="Shared by you with others" className="text-slate-400">
+                            <Users className="h-3 w-3" />
+                          </span>
+                        )}
+                        <span className="font-mono text-xs text-slate-400 tabular-nums">{count}</span>
+                      </span>
                     </button>
                   );
                 })}
@@ -851,8 +988,8 @@ export default function App() {
           {sharedLists.length > 0 && (
             <div>
               <div className="px-2 mb-2 flex items-center gap-1.5">
-                <Users className="h-3.5 w-3.5 text-slate-400" />
-                <span className="text-xs font-semibold text-slate-500">Shared With Me</span>
+                <Users className="h-3.5 w-3.5 text-amber-600" />
+                <span className="text-xs font-semibold text-amber-800">Shared With Me</span>
               </div>
               <div className="space-y-1">
                 {sharedLists.map((list) => {
@@ -866,13 +1003,20 @@ export default function App() {
                         setSelectedListId(list.id);
                         setViewSection('tasks');
                       }}
-                      className={`w-full min-h-[40px] flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm transition-colors ${
-                        active ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700 hover:bg-slate-100'
+                      className={`w-full min-h-[44px] flex items-center justify-between gap-2 rounded-xl border-l-2 px-3 py-1.5 text-left text-sm transition-colors ${
+                        active
+                          ? 'border-amber-500 bg-amber-50 text-amber-900 font-semibold'
+                          : 'border-amber-300/80 text-slate-700 hover:bg-amber-50/60'
                       }`}
                     >
                       <span className="flex items-center gap-2.5 min-w-0">
                         <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
-                        <span className="truncate">{list.title}</span>
+                        <span className="min-w-0 flex flex-col">
+                          <span className="truncate leading-tight">{list.title}</span>
+                          <span className="truncate text-[10px] font-normal text-amber-700 leading-tight">
+                            by {list.ownerName}
+                          </span>
+                        </span>
                       </span>
                       <span className="font-mono text-xs text-slate-400 tabular-nums shrink-0">{count}</span>
                     </button>
@@ -884,6 +1028,20 @@ export default function App() {
         </div>
 
         <div className="border-t border-slate-100 p-3 space-y-1">
+          <button
+            type="button"
+            onClick={() => setGroupsModalOpen(true)}
+            className="w-full min-h-[40px] flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors"
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <Users className="h-4 w-4 text-slate-500" />
+              <span className="truncate">Groups</span>
+            </span>
+            {groups.length > 0 && (
+              <span className="font-mono text-xs text-slate-400 tabular-nums shrink-0">{groups.length}</span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => setCalendarModalOpen(true)}
@@ -928,6 +1086,18 @@ export default function App() {
       <header className="lg:hidden sticky top-0 z-30 h-14 flex items-center justify-between gap-4 border-b border-slate-200 bg-white/95 backdrop-blur-md px-4">
         <TaskmanLogo size={28} />
         <div className="flex items-center gap-2 shrink-0">
+          {isOnline && sessionAuthenticated && (
+            <button
+              type="button"
+              onClick={refreshWorkspace}
+              disabled={refreshing}
+              aria-label="Refresh changes"
+              title="Refresh changes"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          )}
           <PWAInstallButton compact />
           {activeList && canEditActiveList && (viewSection === 'tasks' || viewSection === 'overview') && (
             <button
@@ -965,6 +1135,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            {isOnline && sessionAuthenticated && (
+              <button
+                type="button"
+                onClick={refreshWorkspace}
+                disabled={refreshing}
+                aria-label="Refresh changes from other users"
+                className="min-h-[40px] inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+                <span>{refreshing ? 'Refreshing...' : 'Refresh'}</span>
+              </button>
+            )}
             <PWAInstallButton />
             {viewSection === 'overview' && activeList && canEditActiveList && (
               <button
@@ -1059,6 +1241,10 @@ export default function App() {
             <OverviewPage
               lists={lists}
               todos={todos}
+              currentUserId={currentUser.id}
+              isRefreshing={refreshing}
+              canRefresh={isOnline && sessionAuthenticated}
+              onRefresh={refreshWorkspace}
               onOpenList={(listId) => {
                 setSelectedListId(listId);
                 setViewSection('tasks');
@@ -1104,10 +1290,15 @@ export default function App() {
                 {lists.map((list) => {
                   const total = todos.filter((t) => t.listId === list.id).length;
                   const done = todos.filter((t) => t.listId === list.id && t.completed).length;
+                  const isOwned = list.myPermission === 'owner';
                   return (
                     <div
                       key={list.id}
-                      className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4"
+                      className={`flex items-center justify-between gap-3 rounded-2xl border p-4 ${
+                        isOwned
+                          ? 'border-slate-200 bg-white'
+                          : 'border-amber-200 border-l-4 border-l-amber-400 bg-amber-50/40'
+                      }`}
                     >
                       <button
                         type="button"
@@ -1121,13 +1312,25 @@ export default function App() {
                           <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
                           <p className="truncate text-sm font-bold text-slate-900">{list.title}</p>
                         </div>
-                        <p className="mt-1 text-xs text-slate-500">
-                          {list.myPermission === 'owner' ? 'Owned by you' : `Shared by ${list.ownerName}`}
-                          <span aria-hidden="true"> · </span>
-                          <span className="font-mono tabular-nums">{done}/{total}</span> tasks
+                        <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
+                          {isOwned ? (
+                            <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                              <User className="h-3 w-3 text-slate-400" />
+                              <span>Owned by you</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-amber-800 font-semibold">
+                              <Users className="h-3 w-3 text-amber-600" />
+                              <span>Shared by {list.ownerName}</span>
+                            </span>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            <span className="font-mono tabular-nums">{done}/{total}</span> tasks
+                          </span>
                         </p>
                       </button>
-                      {list.myPermission === 'owner' && (
+                      {isOwned && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1153,6 +1356,14 @@ export default function App() {
                   {currentUser.email} · {currentUser.role === 'admin' ? 'Administrator' : 'Regular User'}
                 </p>
                 <div className="mt-5 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setGroupsModalOpen(true)}
+                    className="w-full min-h-[44px] flex items-center justify-between rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    <span>User Groups ({groups.length})</span>
+                    <Users className="h-4 w-4 text-blue-600" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setCalendarModalOpen(true)}
@@ -1204,22 +1415,49 @@ export default function App() {
           ) : (
             <div className="space-y-5">
               {/* List Header & Summary Strip */}
-              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+              <div
+                className={`rounded-2xl border p-5 ${
+                  activeList.myPermission === 'owner'
+                    ? 'border-slate-200 bg-white'
+                    : 'border-amber-200 border-l-4 border-l-amber-400 bg-amber-50/40'
+                }`}
+              >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2.5">
                       <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: activeList.color }} />
                       <h2 className="text-lg font-bold text-slate-900 truncate">{activeList.title}</h2>
                     </div>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {activeList.myPermission === 'owner'
-                        ? activeList.shareMode === 'private'
-                          ? 'Private list'
-                          : activeList.shareMode === 'all_users'
-                            ? `Shared with all users (${activeList.allUsersPermission})`
-                            : `Shared with ${activeList.shares?.length || 0} collaborator(s)`
-                        : `Shared by ${activeList.ownerName} · Your access: ${activeList.myPermission}`}
-                      {activeList.description ? ` · ${activeList.description}` : ''}
+                    <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
+                      {activeList.myPermission === 'owner' ? (
+                        <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                          <User className="h-3.5 w-3.5 text-slate-400" />
+                          <span>
+                            {activeList.shareMode === 'private'
+                              ? 'Owned by you · Private'
+                              : activeList.shareMode === 'all_users'
+                                ? `Owned by you · Shared with all users (${activeList.allUsersPermission})`
+                                : `Owned by you · Shared with ${activeList.shares?.length || 0} user(s)${
+                                    (activeList.groupShares?.length || 0) > 0
+                                      ? `, ${activeList.groupShares!.length} group(s)`
+                                      : ''
+                                  }`}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-amber-800 font-semibold">
+                          <Users className="h-3.5 w-3.5 text-amber-600" />
+                          <span>
+                            Shared by {activeList.ownerName} · Your access: {activeList.myPermission}
+                          </span>
+                        </span>
+                      )}
+                      {activeList.description && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{activeList.description}</span>
+                        </>
+                      )}
                     </p>
                   </div>
 
@@ -1420,11 +1658,26 @@ export default function App() {
         editingList={editingList}
         currentUserId={currentUser.id}
         directory={directory}
+        groups={groups}
         isOnline={isOnline && sessionAuthenticated}
         onClose={() => setListModalOpen(false)}
+        onOpenGroupsModal={() => setGroupsModalOpen(true)}
         onSave={handleSaveList}
         onRequestDeleteList={(list) => setDeleteListTarget(list)}
         onRequestRemoveCollaborator={handleRequestRemoveCollaborator}
+        onRequestRemoveGroupShare={handleRequestRemoveGroupShare}
+      />
+
+      <GroupsModal
+        open={groupsModalOpen}
+        groups={groups}
+        directory={directory}
+        currentUserId={currentUser.id}
+        isAdmin={currentUser.role === 'admin'}
+        isOnline={isOnline && sessionAuthenticated}
+        onClose={() => setGroupsModalOpen(false)}
+        onSaveGroup={handleSaveGroup}
+        onRequestDeleteGroup={(group) => setDeleteGroupTarget(group)}
       />
 
       <CalendarModal
@@ -1482,6 +1735,37 @@ export default function App() {
           setDeleteCollabTarget(null);
         }}
         onConfirm={handleConfirmRemoveCollaborator}
+      />
+
+      <ConfirmDeleteDialog
+        open={Boolean(deleteGroupShareTarget)}
+        title="Remove Group Access"
+        description={
+          deleteGroupShareTarget
+            ? `Remove group "${deleteGroupShareTarget.groupShare.groupName}" from this shared list?`
+            : ''
+        }
+        confirmLabel="Remove Group"
+        busy={deleteBusy}
+        onCancel={() => {
+          groupShareResolveRef.current = null;
+          setDeleteGroupShareTarget(null);
+        }}
+        onConfirm={handleConfirmRemoveGroupShare}
+      />
+
+      <ConfirmDeleteDialog
+        open={Boolean(deleteGroupTarget)}
+        title="Delete User Group"
+        description={
+          deleteGroupTarget
+            ? `Permanently delete group "${deleteGroupTarget.name}"? Any task lists shared with this group will revoke group-based access.`
+            : ''
+        }
+        confirmLabel="Delete Group"
+        busy={deleteBusy}
+        onCancel={() => setDeleteGroupTarget(null)}
+        onConfirm={handleConfirmDeleteGroup}
       />
     </div>
   );

@@ -1,11 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Repeat, X } from 'lucide-react';
-import type { DurationUnit, RepeatFrequency, TodoItem, TodoTreeNode, WeekdayCode } from '../types/taskman.ts';
+import type {
+  DurationUnit,
+  RepeatFrequency,
+  TaskPriority,
+  TodoItem,
+  TodoTreeNode,
+  WeekdayCode,
+} from '../types/taskman.ts';
 import {
   daysInMonthUtc,
   formatOrdinalWeekdayToken,
   formatYearDateLabel,
   MONTH_OPTIONS,
+  normalizeRepeatInterval,
   normalizeYearDates,
   ORDINAL_OPTIONS,
   parseMonthDaysInput,
@@ -13,17 +21,21 @@ import {
   WEEKDAY_OPTIONS,
 } from '../utils/recurrence.ts';
 import type { OrdinalPosition } from '../utils/recurrence.ts';
-import { flattenTodoTreeOptions } from '../utils/taskTree.ts';
+import { flattenTodoTreeOptions, normalizePriority, PRIORITY_OPTIONS } from '../utils/taskTree.ts';
 
 export interface TaskSavePayload {
   title: string;
   notes: string;
   parentId: string | null;
+  priority: TaskPriority;
   startDate: string | null;
   startTime: string | null;
+  dueDate: string | null;
+  dueTime: string | null;
   durationValue: number | null;
   durationUnit: DurationUnit;
   repeatFrequency: RepeatFrequency;
+  repeatInterval: number;
   repeatWeekdays: WeekdayCode[];
   repeatMonthDays: number[];
   repeatYearMonth: number | null;
@@ -81,12 +93,16 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [parentId, setParentId] = useState<string>('');
+  const [priority, setPriority] = useState<TaskPriority>('medium');
   const [startDate, setStartDate] = useState('');
   const [startTime, setStartTime] = useState('');
+  const [dueDate, setDueDate] = useState('');
+  const [dueTime, setDueTime] = useState('');
   const [durationValue, setDurationValue] = useState('');
   const [durationUnit, setDurationUnit] = useState<DurationUnit>('hours');
 
   const [repeatFrequency, setRepeatFrequency] = useState<RepeatFrequency>('none');
+  const [repeatIntervalInput, setRepeatIntervalInput] = useState<string>('1');
   const [repeatWeekdays, setRepeatWeekdays] = useState<WeekdayCode[]>([]);
   const [repeatMonthDays, setRepeatMonthDays] = useState<number[]>([]);
   const [monthlyDaysInput, setMonthlyDaysInput] = useState<string>('');
@@ -116,11 +132,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTitle(editingTodo.title);
       setNotes(editingTodo.notes || '');
       setParentId(editingTodo.parentId || '');
+      setPriority(normalizePriority(editingTodo.priority));
       setStartDate(editingTodo.startDate || '');
       setStartTime(editingTodo.startTime || '');
+      setDueDate(editingTodo.dueDate || '');
+      setDueTime(editingTodo.dueTime || '');
       setDurationValue(editingTodo.durationValue !== null ? String(editingTodo.durationValue) : '');
       setDurationUnit(editingTodo.durationUnit || 'hours');
       setRepeatFrequency(editingTodo.repeatFrequency || 'none');
+      setRepeatIntervalInput(String(normalizeRepeatInterval(editingTodo.repeatInterval)));
       setRepeatWeekdays(editingTodo.repeatWeekdays || []);
       setRepeatMonthDays(monthDays);
       setMonthlyDaysInput(monthDays.join(', '));
@@ -147,11 +167,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTitle('');
       setNotes('');
       setParentId(defaultParentId || '');
+      setPriority('medium');
       setStartDate('');
       setStartTime('');
+      setDueDate('');
+      setDueTime('');
       setDurationValue('');
       setDurationUnit('hours');
       setRepeatFrequency('none');
+      setRepeatIntervalInput('1');
       setRepeatWeekdays([]);
       setRepeatMonthDays([]);
       setMonthlyDaysInput('');
@@ -264,6 +288,16 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       return;
     }
 
+    let parsedInterval = 1;
+    if (repeatFrequency !== 'none') {
+      const intervalNum = Number(repeatIntervalInput);
+      if (!Number.isInteger(intervalNum) || intervalNum < 1 || intervalNum > 999) {
+        setError('Repeat interval must be a whole number between 1 and 999.');
+        return;
+      }
+      parsedInterval = intervalNum;
+    }
+
     const normalizedYearDates = repeatFrequency === 'yearly' ? normalizeYearDates(repeatYearDates) : [];
     const firstYearEntry = normalizedYearDates.length > 0
       ? parseYearScheduleEntries(normalizedYearDates)[0]
@@ -277,11 +311,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         title: title.trim(),
         notes: notes.trim(),
         parentId: parentId || null,
+        priority,
         startDate: startDate || null,
         startTime: startDate && startTime ? startTime : null,
+        dueDate: dueDate || null,
+        dueTime: dueDate && dueTime ? dueTime : null,
         durationValue: parsedDur !== null && Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : null,
         durationUnit,
         repeatFrequency,
+        repeatInterval: repeatFrequency !== 'none' ? parsedInterval : 1,
         repeatWeekdays: repeatFrequency === 'weekly' ? repeatWeekdays : [],
         repeatMonthDays: repeatFrequency === 'monthly' ? repeatMonthDays : [],
         repeatYearMonth: firstYearEntry ? firstYearEntry.month : null,
@@ -362,6 +400,31 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </select>
           </div>
 
+          <div>
+            <span className="block text-xs font-semibold text-slate-700">Priority</span>
+            <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+              {PRIORITY_OPTIONS.map((opt) => {
+                const active = priority === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setPriority(opt.value)}
+                    className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-semibold transition-colors ${
+                      active
+                        ? 'border-slate-900 bg-slate-900 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className={`h-2 w-2 rounded-full ${active ? 'bg-white' : opt.dotClass}`} />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="task-start-date" className="block text-xs font-semibold text-slate-700">
@@ -386,6 +449,38 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 disabled={!startDate}
                 value={startTime}
                 onChange={(e) => setStartTime(e.target.value)}
+                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono text-slate-900 disabled:bg-slate-50 disabled:text-slate-400 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="task-due-date" className="block text-xs font-semibold text-slate-700">
+                Completion Deadline (optional)
+              </label>
+              <input
+                id="task-due-date"
+                type="date"
+                value={dueDate}
+                onChange={(e) => {
+                  setDueDate(e.target.value);
+                  if (!e.target.value) setDueTime('');
+                }}
+                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="task-due-time" className="block text-xs font-semibold text-slate-700">
+                Deadline Time (optional)
+              </label>
+              <input
+                id="task-due-time"
+                type="time"
+                disabled={!dueDate}
+                value={dueTime}
+                onChange={(e) => setDueTime(e.target.value)}
                 className="mt-1.5 w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono text-slate-900 disabled:bg-slate-50 disabled:text-slate-400 focus:border-blue-600 focus:outline-none"
               />
             </div>
@@ -450,6 +545,32 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               <option value="monthly">Monthly (select days of month)</option>
               <option value="yearly">Yearly (select dates in the year)</option>
             </select>
+
+            {repeatFrequency !== 'none' && (
+              <div className="flex items-center gap-2.5">
+                <label htmlFor="task-repeat-interval" className="text-xs font-semibold text-slate-700 whitespace-nowrap">
+                  Repeat every
+                </label>
+                <input
+                  id="task-repeat-interval"
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={repeatIntervalInput}
+                  onChange={(e) => setRepeatIntervalInput(e.target.value)}
+                  className="w-20 min-h-[40px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+                <span className="text-xs font-medium text-slate-600">
+                  {repeatFrequency === 'daily'
+                    ? Number(repeatIntervalInput) === 1 ? 'day' : 'days'
+                    : repeatFrequency === 'weekly'
+                      ? Number(repeatIntervalInput) === 1 ? 'week' : 'weeks'
+                      : repeatFrequency === 'monthly'
+                        ? Number(repeatIntervalInput) === 1 ? 'month' : 'months'
+                        : Number(repeatIntervalInput) === 1 ? 'year' : 'years'}
+                </span>
+              </div>
+            )}
 
             {repeatFrequency === 'weekly' && (
               <div>

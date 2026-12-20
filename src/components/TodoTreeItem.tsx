@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { Calendar, Check, ChevronDown, ChevronRight, Clock, Pencil, Plus, Repeat, Trash2, UserCheck } from 'lucide-react';
+import { Calendar, Check, ChevronDown, ChevronRight, Clock, Flag, Pencil, Plus, Repeat, Trash2, UserCheck } from 'lucide-react';
 import type { TodoTreeNode } from '../types/taskman.ts';
 import { formatRepeatSummary } from '../utils/recurrence.ts';
-import { formatDurationHours, formatOwnDuration, getTaskDueStatus } from '../utils/taskTree.ts';
+import { formatDurationHours, formatOwnDuration, getPriorityMeta, getTaskDueStatus } from '../utils/taskTree.ts';
 
 interface TodoTreeItemProps {
   node: TodoTreeNode;
@@ -29,6 +29,8 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
   const subtreeDur = node.subtreeDurationHours > 0 ? formatDurationHours(node.subtreeDurationHours) : null;
   const repeatText = formatRepeatSummary(node);
   const dueStatus = !node.completed ? getTaskDueStatus(node) : 'unscheduled';
+  const priorityMeta = getPriorityMeta(node.priority);
+  const hasDeadline = Boolean(node.dueDate);
 
   const formatCompletedAt = (iso: string | null): string => {
     if (!iso) return '';
@@ -106,17 +108,25 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
             )}
 
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500">
-              {node.startDate && (
+              {!node.completed && (
+                <span className={`inline-flex items-center gap-1 font-semibold ${priorityMeta.textClass}`}>
+                  <span className={`h-2 w-2 rounded-full ${priorityMeta.dotClass}`} aria-hidden="true" />
+                  <span>{priorityMeta.label}</span>
+                </span>
+              )}
+
+              {node.dueDate && (
                 <span
                   className={`inline-flex items-center gap-1 font-mono tabular-nums ${
                     dueStatus === 'overdue'
                       ? 'text-red-600 font-semibold'
                       : dueStatus === 'due'
-                        ? 'text-amber-700 font-medium'
-                        : ''
+                        ? 'text-amber-700 font-semibold'
+                        : 'text-slate-700 font-medium'
                   }`}
                 >
-                  <Calendar
+                  {!node.completed && <span aria-hidden="true" className="text-slate-300">·</span>}
+                  <Flag
                     className={`h-3.5 w-3.5 ${
                       dueStatus === 'overdue'
                         ? 'text-red-500'
@@ -126,16 +136,53 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
                     }`}
                   />
                   <span>
+                    Due {node.dueDate}
+                    {node.dueTime ? ` ${node.dueTime}` : ''}
+                    {dueStatus === 'overdue' ? ' · Overdue' : dueStatus === 'due' ? ' · Due today' : ''}
+                  </span>
+                </span>
+              )}
+
+              {node.startDate && (
+                <span
+                  className={`inline-flex items-center gap-1 font-mono tabular-nums ${
+                    !hasDeadline && dueStatus === 'overdue'
+                      ? 'text-red-600 font-semibold'
+                      : !hasDeadline && dueStatus === 'due'
+                        ? 'text-amber-700 font-medium'
+                        : ''
+                  }`}
+                >
+                  {(!node.completed || hasDeadline) && (
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                  )}
+                  <Calendar
+                    className={`h-3.5 w-3.5 ${
+                      !hasDeadline && dueStatus === 'overdue'
+                        ? 'text-red-500'
+                        : !hasDeadline && dueStatus === 'due'
+                          ? 'text-amber-600'
+                          : 'text-slate-400'
+                    }`}
+                  />
+                  <span>
+                    {hasDeadline ? 'Start ' : ''}
                     {node.startDate}
                     {node.startTime ? ` ${node.startTime}` : ''}
-                    {dueStatus === 'overdue' ? ' · Overdue' : dueStatus === 'due' ? ' · Due today' : ''}
+                    {!hasDeadline && dueStatus === 'overdue'
+                      ? ' · Overdue'
+                      : !hasDeadline && dueStatus === 'due'
+                        ? ' · Due today'
+                        : ''}
                   </span>
                 </span>
               )}
 
               {(ownDur || (hasChildren && subtreeDur)) && (
                 <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  {node.startDate && <span aria-hidden="true">·</span>}
+                  {(!node.completed || node.startDate || hasDeadline) && (
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                  )}
                   <Clock className="h-3.5 w-3.5 text-slate-400" />
                   <span>
                     {hasChildren && subtreeDur
@@ -147,7 +194,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
 
               {hasChildren && (
                 <span>
-                  <span aria-hidden="true">· </span>
+                  <span aria-hidden="true" className="text-slate-300">· </span>
                   <span className="font-mono tabular-nums">{node.descendantCount}</span> sub-task
                   {node.descendantCount === 1 ? '' : 's'}
                 </span>
@@ -155,7 +202,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
 
               {repeatText && (
                 <span className="inline-flex items-center gap-1 text-slate-600">
-                  {(node.startDate || ownDur || (hasChildren && subtreeDur) || hasChildren) && (
+                  {(!node.completed || node.startDate || hasDeadline || ownDur || (hasChildren && subtreeDur) || hasChildren) && (
                     <span aria-hidden="true" className="text-slate-300">·</span>
                   )}
                   <Repeat className="h-3.5 w-3.5 text-slate-400" />
@@ -165,7 +212,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
 
               {node.completed && node.completedByName && (
                 <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                  {(node.startDate || ownDur || hasChildren || repeatText) && (
+                  {(node.startDate || hasDeadline || ownDur || hasChildren || repeatText) && (
                     <span aria-hidden="true" className="text-slate-300">·</span>
                   )}
                   <UserCheck className="h-3.5 w-3.5" />

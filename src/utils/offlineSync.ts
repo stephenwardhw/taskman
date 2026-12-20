@@ -4,7 +4,9 @@ import type {
   ShareMode,
   SharePermission,
   TaskList,
+  TaskPriority,
   TodoItem,
+  UserGroup,
   UserPublic,
   WeekdayCode,
 } from '../types/taskman.ts';
@@ -52,11 +54,15 @@ export type OfflineOperation =
         parentId: string | null;
         title: string;
         notes: string;
+        priority: TaskPriority;
         startDate: string | null;
         startTime: string | null;
+        dueDate: string | null;
+        dueTime: string | null;
         durationValue: number | null;
         durationUnit: DurationUnit;
         repeatFrequency: RepeatFrequency;
+        repeatInterval: number;
         repeatWeekdays: WeekdayCode[];
         repeatMonthDays: number[];
         repeatYearMonth: number | null;
@@ -74,11 +80,15 @@ export type OfflineOperation =
         parentId?: string | null;
         title?: string;
         notes?: string;
+        priority?: TaskPriority;
         startDate?: string | null;
         startTime?: string | null;
+        dueDate?: string | null;
+        dueTime?: string | null;
         durationValue?: number | null;
         durationUnit?: DurationUnit;
         repeatFrequency?: RepeatFrequency;
+        repeatInterval?: number;
         repeatWeekdays?: WeekdayCode[];
         repeatMonthDays?: number[];
         repeatYearMonth?: number | null;
@@ -104,6 +114,7 @@ export interface OfflineWorkspaceSnapshot {
   user: UserPublic;
   lists: TaskList[];
   todos: TodoItem[];
+  groups?: UserGroup[];
   pendingOps: OfflineOperation[];
   lastSyncedAt: string;
 }

@@ -4,6 +4,7 @@ export type SharePermission = 'viewer' | 'editor';
 export type DurationUnit = 'hours' | 'days';
 export type RepeatFrequency = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type WeekdayCode = 'SU' | 'MO' | 'TU' | 'WE' | 'TH' | 'FR' | 'SA';
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 
 export interface UserPublic {
   id: string;
@@ -16,12 +17,39 @@ export interface UserPublic {
   lastLoginAt: string | null;
 }
 
+export interface UserGroupMember {
+  id: string;
+  name: string;
+  email: string;
+}
+
+export interface UserGroup {
+  id: string;
+  name: string;
+  description: string;
+  ownerId: string;
+  ownerName: string;
+  memberIds: string[];
+  members: UserGroupMember[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface TaskListShare {
   id: string;
   listId: string;
   userId: string;
   userEmail: string;
   userName: string;
+  permission: SharePermission;
+}
+
+export interface TaskListGroupShare {
+  id: string;
+  listId: string;
+  groupId: string;
+  groupName: string;
+  memberCount: number;
   permission: SharePermission;
 }
 
@@ -38,6 +66,7 @@ export interface TaskList {
   updatedAt: string;
   myPermission: 'owner' | SharePermission;
   shares?: TaskListShare[];
+  groupShares?: TaskListGroupShare[];
 }
 
 export interface TodoItem {
@@ -46,11 +75,15 @@ export interface TodoItem {
   parentId: string | null;
   title: string;
   notes: string;
+  priority: TaskPriority;
   startDate: string | null;
   startTime: string | null;
+  dueDate: string | null;
+  dueTime: string | null;
   durationValue: number | null;
   durationUnit: DurationUnit;
   repeatFrequency: RepeatFrequency;
+  repeatInterval: number;
   repeatWeekdays: WeekdayCode[];
   repeatMonthDays: number[];
   repeatYearMonth: number | null;

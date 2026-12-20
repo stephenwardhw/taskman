@@ -15,11 +15,13 @@ import type {
   RepeatFrequency,
   ShareMode,
   SharePermission,
+  TaskPriority,
   UserPublic,
   UserRole,
   WeekdayCode,
 } from './src/types/taskman.ts';
 import { normalizeRecurrenceRule } from './src/utils/recurrence.ts';
+import { normalizePriority } from './src/utils/taskTree.ts';
 
 interface AuthedRequest extends Request {
   authUser?: UserPublic;
@@ -446,6 +448,98 @@ async function startServer() {
     }
   });
 
+  // User Groups for Group Sharing
+  app.get('/api/groups', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const groups = await store.listGroupsForUser(req.authUser!.id, req.authUser!.role === 'admin');
+      res.json({ groups });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/groups', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+      const memberIds: string[] = Array.isArray(req.body?.memberIds)
+        ? Array.from(
+            new Set<string>(
+              req.body.memberIds.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()))
+            )
+          )
+        : [];
+      if (!name) {
+        res.status(400).json({ error: 'Group name is required.' });
+        return;
+      }
+      const group = await store.createGroup({
+        ownerId: req.authUser!.id,
+        name: name.slice(0, 120),
+        description: description.slice(0, 500),
+        memberIds,
+      });
+      res.status(201).json({ group });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/groups/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const existing = await store.getGroupById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Group not found.' });
+        return;
+      }
+      if (existing.ownerId !== req.authUser!.id && req.authUser!.role !== 'admin') {
+        res.status(403).json({ error: 'Only the group owner or an admin can edit this group.' });
+        return;
+      }
+      const patch: { name?: string; description?: string; memberIds?: string[] } = {};
+      if (typeof req.body?.name === 'string') {
+        const trimmed = req.body.name.trim();
+        if (!trimmed) {
+          res.status(400).json({ error: 'Group name cannot be empty.' });
+          return;
+        }
+        patch.name = trimmed.slice(0, 120);
+      }
+      if (typeof req.body?.description === 'string') {
+        patch.description = req.body.description.trim().slice(0, 500);
+      }
+      if (Array.isArray(req.body?.memberIds)) {
+        patch.memberIds = Array.from(
+          new Set<string>(
+            req.body.memberIds.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()))
+          )
+        );
+      }
+      const updated = await store.updateGroup(existing.id, patch);
+      res.json({ group: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/groups/:id', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const existing = await store.getGroupById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Group not found.' });
+        return;
+      }
+      if (existing.ownerId !== req.authUser!.id && req.authUser!.role !== 'admin') {
+        res.status(403).json({ error: 'Only the group owner or an admin can delete this group.' });
+        return;
+      }
+      await store.deleteGroup(existing.id);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Task Lists
   app.get('/api/lists', requireAuth, async (req: AuthedRequest, res, next) => {
     try {
@@ -479,18 +573,35 @@ async function startServer() {
         allUsersPermission,
       });
 
-      if (Array.isArray(req.body?.shares) && shareMode === 'shared_users') {
-        const sanitizedShares = req.body.shares
-          .filter((s: unknown): s is { userId: string; permission: SharePermission } => {
-            if (!s || typeof s !== 'object') return false;
-            const obj = s as Record<string, unknown>;
-            return typeof obj.userId === 'string' && obj.userId !== req.authUser!.id;
-          })
-          .map((s: { userId: string; permission: unknown }) => ({
-            userId: s.userId,
-            permission: (s.permission === 'editor' ? 'editor' : 'viewer') as SharePermission,
+      if (shareMode === 'shared_users') {
+        if (Array.isArray(req.body?.shares)) {
+          const sanitizedShares = req.body.shares
+            .filter((s: unknown): s is { userId: string; permission: SharePermission } => {
+              if (!s || typeof s !== 'object') return false;
+              const obj = s as Record<string, unknown>;
+              return typeof obj.userId === 'string' && obj.userId !== req.authUser!.id;
+            })
+            .map((s: { userId: string; permission: unknown }) => ({
+              userId: s.userId,
+              permission: (s.permission === 'editor' ? 'editor' : 'viewer') as SharePermission,
+            }));
+          list.shares = await store.replaceListShares(list.id, sanitizedShares);
+        }
+        if (Array.isArray(req.body?.groupShares)) {
+          const gsMap = new Map<string, SharePermission>();
+          for (const gs of req.body.groupShares) {
+            if (!gs || typeof gs !== 'object') continue;
+            const obj = gs as Record<string, unknown>;
+            if (typeof obj.groupId === 'string' && obj.groupId.trim()) {
+              gsMap.set(obj.groupId.trim(), obj.permission === 'editor' ? 'editor' : 'viewer');
+            }
+          }
+          const sanitizedGroupShares = Array.from(gsMap.entries()).map(([groupId, permission]) => ({
+            groupId,
+            permission,
           }));
-        list.shares = await store.replaceListShares(list.id, sanitizedShares);
+          list.groupShares = await store.replaceListGroupShares(list.id, sanitizedGroupShares);
+        }
       }
 
       res.status(201).json({ list });
@@ -557,19 +668,38 @@ async function startServer() {
         res.status(403).json({ error: 'Only the list owner can manage collaborators.' });
         return;
       }
-      const rawShares = Array.isArray(req.body?.shares) ? req.body.shares : [];
-      const shareMap = new Map<string, SharePermission>();
-      for (const s of rawShares) {
-        if (!s || typeof s !== 'object') continue;
-        const obj = s as Record<string, unknown>;
-        if (typeof obj.userId === 'string' && obj.userId !== req.authUser!.id) {
-          shareMap.set(obj.userId, obj.permission === 'editor' ? 'editor' : 'viewer');
-        }
-      }
-      const sanitized = Array.from(shareMap.entries()).map(([userId, permission]) => ({ userId, permission }));
+      const rawShares = Array.isArray(req.body?.shares) ? req.body.shares : null;
+      const rawGroupShares = Array.isArray(req.body?.groupShares) ? req.body.groupShares : null;
 
-      const shares = await store.replaceListShares(list.id, sanitized);
-      res.json({ shares });
+      let shares = list.shares || [];
+      if (rawShares !== null) {
+        const shareMap = new Map<string, SharePermission>();
+        for (const s of rawShares) {
+          if (!s || typeof s !== 'object') continue;
+          const obj = s as Record<string, unknown>;
+          if (typeof obj.userId === 'string' && obj.userId !== req.authUser!.id) {
+            shareMap.set(obj.userId, obj.permission === 'editor' ? 'editor' : 'viewer');
+          }
+        }
+        const sanitized = Array.from(shareMap.entries()).map(([userId, permission]) => ({ userId, permission }));
+        shares = await store.replaceListShares(list.id, sanitized);
+      }
+
+      let groupShares = list.groupShares || [];
+      if (rawGroupShares !== null) {
+        const gsMap = new Map<string, SharePermission>();
+        for (const gs of rawGroupShares) {
+          if (!gs || typeof gs !== 'object') continue;
+          const obj = gs as Record<string, unknown>;
+          if (typeof obj.groupId === 'string' && obj.groupId.trim()) {
+            gsMap.set(obj.groupId.trim(), obj.permission === 'editor' ? 'editor' : 'viewer');
+          }
+        }
+        const sanitizedGroups = Array.from(gsMap.entries()).map(([groupId, permission]) => ({ groupId, permission }));
+        groupShares = await store.replaceListGroupShares(list.id, sanitizedGroups);
+      }
+
+      res.json({ shares, groupShares });
     } catch (err) {
       next(err);
     }
@@ -583,6 +713,20 @@ async function startServer() {
         return;
       }
       await store.removeListShare(list.id, req.params.userId);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/lists/:id/group-shares/:groupId', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const list = await store.getListForUser(req.params.id, req.authUser!.id);
+      if (!list || list.myPermission !== 'owner') {
+        res.status(403).json({ error: 'Only the list owner can remove group access.' });
+        return;
+      }
+      await store.removeListGroupShare(list.id, req.params.groupId);
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -667,6 +811,15 @@ async function startServer() {
         typeof req.body?.startTime === 'string' && /^\d{2}:\d{2}$/.test(req.body.startTime)
           ? req.body.startTime
           : null;
+      const dueDate =
+        typeof req.body?.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.dueDate)
+          ? req.body.dueDate
+          : null;
+      const dueTime =
+        dueDate && typeof req.body?.dueTime === 'string' && /^\d{2}:\d{2}$/.test(req.body.dueTime)
+          ? req.body.dueTime
+          : null;
+      const priority: TaskPriority = normalizePriority(req.body?.priority);
       const rawDur = req.body?.durationValue;
       const durationValue =
         rawDur !== null && rawDur !== undefined && rawDur !== '' && Number.isFinite(Number(rawDur)) && Number(rawDur) > 0
@@ -679,6 +832,7 @@ async function startServer() {
 
       const rec = normalizeRecurrenceRule({
         repeatFrequency: req.body?.repeatFrequency,
+        repeatInterval: req.body?.repeatInterval,
         repeatWeekdays: req.body?.repeatWeekdays,
         repeatMonthDays: req.body?.repeatMonthDays,
         repeatYearMonth: req.body?.repeatYearMonth,
@@ -693,11 +847,15 @@ async function startServer() {
         parentId,
         title: title.slice(0, 255),
         notes,
+        priority,
         startDate,
         startTime,
+        dueDate,
+        dueTime,
         durationValue,
         durationUnit,
         repeatFrequency: rec.repeatFrequency,
+        repeatInterval: rec.repeatInterval,
         repeatWeekdays: rec.repeatWeekdays,
         repeatMonthDays: rec.repeatMonthDays,
         repeatYearMonth: rec.repeatYearMonth,
@@ -730,11 +888,15 @@ async function startServer() {
         parentId?: string | null;
         title?: string;
         notes?: string;
+        priority?: TaskPriority;
         startDate?: string | null;
         startTime?: string | null;
+        dueDate?: string | null;
+        dueTime?: string | null;
         durationValue?: number | null;
         durationUnit?: DurationUnit;
         repeatFrequency?: RepeatFrequency;
+        repeatInterval?: number;
         repeatWeekdays?: WeekdayCode[];
         repeatMonthDays?: number[];
         repeatYearMonth?: number | null;
@@ -752,6 +914,9 @@ async function startServer() {
       }
       if (typeof req.body?.notes === 'string') {
         patch.notes = req.body.notes.slice(0, 4000);
+      }
+      if (req.body?.priority !== undefined) {
+        patch.priority = normalizePriority(req.body.priority);
       }
       if (req.body?.parentId !== undefined) {
         const nextParentId =
@@ -787,6 +952,21 @@ async function startServer() {
             ? req.body.startTime
             : null;
       }
+      if (req.body?.dueDate !== undefined) {
+        patch.dueDate =
+          typeof req.body.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.dueDate)
+            ? req.body.dueDate
+            : null;
+      }
+      if (req.body?.dueTime !== undefined) {
+        const effectiveDue = patch.dueDate !== undefined ? patch.dueDate : existing.dueDate;
+        patch.dueTime =
+          effectiveDue && typeof req.body.dueTime === 'string' && /^\d{2}:\d{2}$/.test(req.body.dueTime)
+            ? req.body.dueTime
+            : null;
+      } else if (patch.dueDate === null) {
+        patch.dueTime = null;
+      }
       if (req.body?.durationValue !== undefined) {
         const val = req.body.durationValue;
         patch.durationValue =
@@ -797,6 +977,7 @@ async function startServer() {
       }
       if (
         req.body?.repeatFrequency !== undefined ||
+        req.body?.repeatInterval !== undefined ||
         req.body?.repeatWeekdays !== undefined ||
         req.body?.repeatMonthDays !== undefined ||
         req.body?.repeatYearMonth !== undefined ||
@@ -806,6 +987,7 @@ async function startServer() {
       ) {
         const rec = normalizeRecurrenceRule({
           repeatFrequency: req.body?.repeatFrequency !== undefined ? req.body.repeatFrequency : existing.repeatFrequency,
+          repeatInterval: req.body?.repeatInterval !== undefined ? req.body.repeatInterval : existing.repeatInterval,
           repeatWeekdays: req.body?.repeatWeekdays !== undefined ? req.body.repeatWeekdays : existing.repeatWeekdays,
           repeatMonthDays: req.body?.repeatMonthDays !== undefined ? req.body.repeatMonthDays : existing.repeatMonthDays,
           repeatYearMonth: req.body?.repeatYearMonth !== undefined ? req.body.repeatYearMonth : existing.repeatYearMonth,
@@ -814,6 +996,7 @@ async function startServer() {
           repeatEndCount: req.body?.repeatEndCount !== undefined ? req.body.repeatEndCount : existing.repeatEndCount,
         });
         patch.repeatFrequency = rec.repeatFrequency;
+        patch.repeatInterval = rec.repeatInterval;
         patch.repeatWeekdays = rec.repeatWeekdays;
         patch.repeatMonthDays = rec.repeatMonthDays;
         patch.repeatYearMonth = rec.repeatYearMonth;

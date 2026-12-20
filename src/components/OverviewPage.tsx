@@ -1,12 +1,35 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowUpRight, CheckCircle2, FolderKanban, Plus, Search } from 'lucide-react';
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  FolderKanban,
+  Plus,
+  RefreshCw,
+  Search,
+  User,
+  Users,
+} from 'lucide-react';
 import type { TaskList, TodoItem, TodoTreeNode } from '../types/taskman.ts';
-import { buildTodoTree, filterTodoTree, isTaskDueOrOverdue } from '../utils/taskTree.ts';
+import {
+  buildTodoTree,
+  compareTodosByDeadline,
+  compareTodosByPriority,
+  filterTodoTree,
+  isTaskDueOrOverdue,
+  sortTodoTreeByDeadline,
+  sortTodoTreeByPriority,
+} from '../utils/taskTree.ts';
 import { TodoTreeItem } from './TodoTreeItem.tsx';
+
+type OverviewSortMode = 'list' | 'priority' | 'deadline';
 
 interface OverviewPageProps {
   lists: TaskList[];
   todos: TodoItem[];
+  currentUserId: string;
+  isRefreshing: boolean;
+  canRefresh: boolean;
+  onRefresh: () => void;
   onOpenList: (listId: string) => void;
   onCreateList: () => void;
   onToggleComplete: (node: TodoTreeNode) => void;
@@ -18,6 +41,10 @@ interface OverviewPageProps {
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   lists,
   todos,
+  currentUserId,
+  isRefreshing,
+  canRefresh,
+  onRefresh,
   onOpenList,
   onCreateList,
   onToggleComplete,
@@ -27,42 +54,141 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 }) => {
   const [includeCompleted, setIncludeCompleted] = useState(false);
   const [dueOrOverdueOnly, setDueOrOverdueOnly] = useState(true);
+  const [createdByMeOnly, setCreatedByMeOnly] = useState(false);
+  const [sortMode, setSortMode] = useState<OverviewSortMode>('list');
+  const [groupByList, setGroupByList] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+
+  const listById = useMemo(() => new Map(lists.map((l) => [l.id, l])), [lists]);
 
   const metrics = useMemo(() => {
     const now = new Date();
-    const total = todos.length;
-    const completed = todos.filter((t) => t.completed).length;
+    const scopedTodos = createdByMeOnly
+      ? todos.filter((t) => t.createdByUserId === currentUserId)
+      : todos;
+    const total = scopedTodos.length;
+    const completed = scopedTodos.filter((t) => t.completed).length;
     const active = total - completed;
-    const dueOrOverdueActive = todos.filter((t) => !t.completed && isTaskDueOrOverdue(t, now)).length;
+    const dueOrOverdueActive = scopedTodos.filter(
+      (t) => !t.completed && isTaskDueOrOverdue(t, now)
+    ).length;
     return { total, completed, active, dueOrOverdueActive };
-  }, [todos]);
+  }, [todos, createdByMeOnly, currentUserId]);
+
+  const sortTree = (nodes: TodoTreeNode[]): TodoTreeNode[] => {
+    if (sortMode === 'priority') return sortTodoTreeByPriority(nodes);
+    if (sortMode === 'deadline') return sortTodoTreeByDeadline(nodes);
+    return nodes;
+  };
 
   const listGroups = useMemo(() => {
     const now = new Date();
     const statusFilter = includeCompleted ? 'all' : 'active';
+    const createdByFilter = createdByMeOnly ? currentUserId : undefined;
     return lists
       .map((list) => {
         const listTodos = todos.filter((t) => t.listId === list.id);
         const tree = buildTodoTree(listTodos);
-        const visibleTree = filterTodoTree(tree, searchQuery, statusFilter, {
+        const filtered = filterTodoTree(tree, searchQuery, statusFilter, {
           dueOrOverdueOnly,
+          createdByUserId: createdByFilter,
           now,
         });
-        const activeCount = listTodos.filter((t) => !t.completed).length;
-        const completedCount = listTodos.length - activeCount;
+        const visibleTree =
+          sortMode === 'priority'
+            ? sortTodoTreeByPriority(filtered)
+            : sortMode === 'deadline'
+              ? sortTodoTreeByDeadline(filtered)
+              : filtered;
+        const activeCount = listTodos.filter(
+          (t) => !t.completed && (!createdByFilter || t.createdByUserId === createdByFilter)
+        ).length;
+        const completedCount = listTodos.filter(
+          (t) => t.completed && (!createdByFilter || t.createdByUserId === createdByFilter)
+        ).length;
         const canEdit = list.myPermission === 'owner' || list.myPermission === 'editor';
         return {
           list,
           visibleTree,
           activeCount,
           completedCount,
-          totalCount: listTodos.length,
+          totalCount: activeCount + completedCount,
           canEdit,
         };
       })
       .filter((group) => group.visibleTree.length > 0);
-  }, [lists, todos, includeCompleted, dueOrOverdueOnly, searchQuery]);
+  }, [lists, todos, includeCompleted, dueOrOverdueOnly, createdByMeOnly, currentUserId, searchQuery, sortMode]);
+
+  // Flat cross-list sorted view when user wants unified Priority or Deadline order across lists
+  const flatItems = useMemo(() => {
+    if (groupByList || sortMode === 'list') return [];
+    const now = new Date();
+    const q = searchQuery.trim().toLowerCase();
+    const byList = new Map<string, Map<string, TodoTreeNode>>();
+    const flatten = (nodes: TodoTreeNode[], target: Map<string, TodoTreeNode>) => {
+      for (const n of nodes) {
+        target.set(n.id, n);
+        if (n.children.length > 0) flatten(n.children, target);
+      }
+    };
+    for (const list of lists) {
+      const m = new Map<string, TodoTreeNode>();
+      flatten(buildTodoTree(todos.filter((t) => t.listId === list.id)), m);
+      byList.set(list.id, m);
+    }
+
+    const matches = todos
+      .filter((t) => {
+        if (!includeCompleted && t.completed) return false;
+        if (dueOrOverdueOnly && !isTaskDueOrOverdue(t, now)) return false;
+        if (createdByMeOnly && t.createdByUserId !== currentUserId) return false;
+        if (q) {
+          const hit =
+            t.title.toLowerCase().includes(q) ||
+            t.notes.toLowerCase().includes(q) ||
+            (t.completedByName || '').toLowerCase().includes(q) ||
+            (listById.get(t.listId)?.title || '').toLowerCase().includes(q);
+          if (!hit) return false;
+        }
+        return true;
+      })
+      .sort(sortMode === 'priority' ? compareTodosByPriority : compareTodosByDeadline);
+
+    return matches
+      .map((t) => {
+        const list = listById.get(t.listId);
+        const node = byList.get(t.listId)?.get(t.id);
+        if (!list || !node) return null;
+        // Render flat leaf view so priority ordering is strictly preserved without duplicate nested trees
+        return {
+          list,
+          node: { ...node, children: [] },
+          hasOriginalChildren: node.children.length > 0,
+          canEdit: list.myPermission === 'owner' || list.myPermission === 'editor',
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [
+    groupByList,
+    sortMode,
+    lists,
+    todos,
+    includeCompleted,
+    dueOrOverdueOnly,
+    createdByMeOnly,
+    currentUserId,
+    searchQuery,
+    listById,
+  ]);
+
+  const handleSortChange = (next: OverviewSortMode) => {
+    setSortMode(next);
+    if (next === 'list') {
+      setGroupByList(true);
+    } else {
+      setGroupByList(false);
+    }
+  };
 
   if (lists.length === 0) {
     return (
@@ -83,6 +209,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
       </div>
     );
   }
+
+  const shownCount = !groupByList && sortMode !== 'list' ? flatItems.length : listGroups.reduce((acc, g) => acc + g.visibleTree.length, 0);
+  const isEmpty = !groupByList && sortMode !== 'list' ? flatItems.length === 0 : listGroups.length === 0;
 
   return (
     <div className="space-y-5">
@@ -107,15 +236,17 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           </p>
         </div>
         <div className="rounded-2xl border border-slate-200 bg-white p-4">
-          <p className="text-xs font-semibold text-slate-500">Lists Shown</p>
+          <p className="text-xs font-semibold text-slate-500">
+            {!groupByList && sortMode !== 'list' ? 'Tasks Shown' : 'Lists Shown'}
+          </p>
           <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
-            {listGroups.length}
+            {!groupByList && sortMode !== 'list' ? shownCount : listGroups.length}
           </p>
         </div>
       </div>
 
       {/* Controls Card */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-md">
             <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -123,59 +254,131 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter active tasks across all lists..."
+              placeholder="Filter tasks across all lists..."
               className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
             />
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={dueOrOverdueOnly}
-              onClick={() => setDueOrOverdueOnly((prev) => !prev)}
-              className="min-h-[42px] inline-flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
-            >
-              <span>Due or overdue only</span>
-              <span
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                  dueOrOverdueOnly ? 'bg-blue-600' : 'bg-slate-300'
-                }`}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <label htmlFor="overview-sort" className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+                Sort
+              </label>
+              <select
+                id="overview-sort"
+                value={sortMode}
+                onChange={(e) => handleSortChange(e.target.value as OverviewSortMode)}
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700 focus:border-blue-600 focus:outline-none"
               >
-                <span
-                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                    dueOrOverdueOnly ? 'translate-x-4.5' : 'translate-x-1'
+                <option value="list">List order</option>
+                <option value="priority">Priority (highest first)</option>
+                <option value="deadline">Deadline (soonest first)</option>
+              </select>
+            </div>
+
+            {sortMode !== 'list' && (
+              <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setGroupByList(false)}
+                  className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    !groupByList ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
-                />
-              </span>
-            </button>
+                >
+                  All together
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupByList(true)}
+                  className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    groupByList ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  By list
+                </button>
+              </div>
+            )}
 
             <button
               type="button"
-              role="switch"
-              aria-checked={includeCompleted}
-              onClick={() => setIncludeCompleted((prev) => !prev)}
-              className="min-h-[42px] inline-flex items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+              onClick={onRefresh}
+              disabled={!canRefresh || isRefreshing}
+              className="min-h-[42px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
-              <span>Include completed tasks</span>
-              <span
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                  includeCompleted ? 'bg-blue-600' : 'bg-slate-300'
-                }`}
-              >
-                <span
-                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                    includeCompleted ? 'translate-x-4.5' : 'translate-x-1'
-                  }`}
-                />
-              </span>
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
             </button>
           </div>
         </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={dueOrOverdueOnly}
+            onClick={() => setDueOrOverdueOnly((prev) => !prev)}
+            className="min-h-[40px] inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+          >
+            <span>Due or overdue only</span>
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                dueOrOverdueOnly ? 'bg-blue-600' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                  dueOrOverdueOnly ? 'translate-x-4.5' : 'translate-x-1'
+                }`}
+              />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={createdByMeOnly}
+            onClick={() => setCreatedByMeOnly((prev) => !prev)}
+            className="min-h-[40px] inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+          >
+            <span>Created by me only</span>
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                createdByMeOnly ? 'bg-blue-600' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                  createdByMeOnly ? 'translate-x-4.5' : 'translate-x-1'
+                }`}
+              />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={includeCompleted}
+            onClick={() => setIncludeCompleted((prev) => !prev)}
+            className="min-h-[40px] inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+          >
+            <span>Include completed</span>
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                includeCompleted ? 'bg-blue-600' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                  includeCompleted ? 'translate-x-4.5' : 'translate-x-1'
+                }`}
+              />
+            </span>
+          </button>
+        </div>
       </div>
 
-      {/* Grouped Task Lists */}
-      {listGroups.length === 0 ? (
+      {/* Empty State */}
+      {isEmpty ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center">
           <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-500" />
           <p className="mt-3 text-sm font-semibold text-slate-900">
@@ -183,9 +386,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               ? 'No matching tasks found'
               : dueOrOverdueOnly
                 ? 'No due or overdue tasks right now'
-                : includeCompleted
-                  ? 'No tasks across any list yet'
-                  : 'No active tasks at the moment'}
+                : createdByMeOnly
+                  ? 'No tasks created by you match the current filters'
+                  : includeCompleted
+                    ? 'No tasks across any list yet'
+                    : 'No active tasks at the moment'}
           </p>
           <p className="mt-1 text-xs text-slate-500">
             {searchQuery.trim()
@@ -193,7 +398,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               : dueOrOverdueOnly
                 ? 'All scheduled tasks due today or earlier are clear, or remaining active tasks are unscheduled or upcoming.'
                 : !includeCompleted && metrics.completed > 0
-                  ? `${metrics.completed} completed task(s) are hidden. Toggle "Include completed tasks" above to review them.`
+                  ? `${metrics.completed} completed task(s) are hidden. Toggle "Include completed" above to review them.`
                   : 'Open a task list to create a new task.'}
           </p>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -204,6 +409,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                 className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 Show All Active Tasks
+              </button>
+            )}
+            {createdByMeOnly && (
+              <button
+                type="button"
+                onClick={() => setCreatedByMeOnly(false)}
+                className="min-h-[40px] inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Include Shared Creators
               </button>
             )}
             {!includeCompleted && metrics.completed > 0 && !searchQuery.trim() && (
@@ -217,58 +431,124 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             )}
           </div>
         </div>
-      ) : (
-        <div className="space-y-5">
-          {listGroups.map(({ list, visibleTree, activeCount, completedCount, totalCount, canEdit }) => (
-            <section key={list.id} className="space-y-2.5">
-              <div className="flex items-center justify-between gap-3 px-1">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2.5">
-                    <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
-                    <h2 className="text-sm font-bold text-slate-900 truncate">{list.title}</h2>
-                  </div>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    {list.myPermission === 'owner' ? 'Owned by you' : `Shared by ${list.ownerName}`}
-                    <span aria-hidden="true"> · </span>
-                    <span className="font-mono tabular-nums">{activeCount}</span> active
-                    {includeCompleted && (
-                      <>
-                        <span aria-hidden="true"> · </span>
-                        <span className="font-mono tabular-nums">
-                          {completedCount}/{totalCount}
-                        </span>{' '}
-                        done
-                      </>
+      ) : !groupByList && sortMode !== 'list' ? (
+        /* Unified Cross-List Sorted Queue */
+        <div className="space-y-2.5">
+          {flatItems.map(({ list, node, canEdit }) => {
+            const isOwned = list.myPermission === 'owner';
+            return (
+              <div key={node.id} className="space-y-1">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenList(list.id)}
+                    className="inline-flex items-center gap-2 text-xs text-slate-500 hover:text-slate-900 min-w-0"
+                  >
+                    <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
+                    <span className="font-semibold text-slate-700 truncate">{list.title}</span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    {isOwned ? (
+                      <span className="inline-flex items-center gap-1 text-slate-500 shrink-0">
+                        <User className="h-3 w-3" />
+                        <span>Yours</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-amber-700 font-medium shrink-0">
+                        <Users className="h-3 w-3" />
+                        <span>Shared by {list.ownerName}</span>
+                      </span>
                     )}
-                  </p>
+                  </button>
+                </div>
+                <TodoTreeItem
+                  node={node}
+                  depth={0}
+                  canEdit={canEdit}
+                  onToggleComplete={onToggleComplete}
+                  onAddSubTodo={onAddSubTodo}
+                  onEdit={onEditTodo}
+                  onRequestDelete={onRequestDeleteTodo}
+                />
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        /* Grouped by Task List */
+        <div className="space-y-5">
+          {listGroups.map(({ list, visibleTree, activeCount, completedCount, totalCount, canEdit }) => {
+            const isOwned = list.myPermission === 'owner';
+            return (
+              <section key={list.id} className="space-y-2.5">
+                <div
+                  className={`flex items-center justify-between gap-3 rounded-xl px-3 py-2 border ${
+                    isOwned
+                      ? 'border-transparent bg-transparent px-1'
+                      : 'border-amber-200/80 bg-amber-50/60'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2.5">
+                      <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: list.color }} />
+                      <h2 className="text-sm font-bold text-slate-900 truncate">{list.title}</h2>
+                    </div>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
+                      {isOwned ? (
+                        <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                          <User className="h-3 w-3 text-slate-400" />
+                          <span>Owned by you</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-amber-800 font-semibold">
+                          <Users className="h-3 w-3 text-amber-600" />
+                          <span>Shared by {list.ownerName}</span>
+                        </span>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        <span className="font-mono tabular-nums">{activeCount}</span> active
+                      </span>
+                      {includeCompleted && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            <span className="font-mono tabular-nums">
+                              {completedCount}/{totalCount}
+                            </span>{' '}
+                            done
+                          </span>
+                        </>
+                      )}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenList(list.id)}
+                    className="min-h-[38px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+                  >
+                    <span>Open List</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => onOpenList(list.id)}
-                  className="min-h-[38px] inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
-                >
-                  <span>Open List</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              <div className="space-y-2.5">
-                {visibleTree.map((node) => (
-                  <TodoTreeItem
-                    key={node.id}
-                    node={node}
-                    depth={0}
-                    canEdit={canEdit}
-                    onToggleComplete={onToggleComplete}
-                    onAddSubTodo={onAddSubTodo}
-                    onEdit={onEditTodo}
-                    onRequestDelete={onRequestDeleteTodo}
-                  />
-                ))}
-              </div>
-            </section>
-          ))}
+                <div className="space-y-2.5">
+                  {sortTree(visibleTree).map((node) => (
+                    <TodoTreeItem
+                      key={node.id}
+                      node={node}
+                      depth={0}
+                      canEdit={canEdit}
+                      onToggleComplete={onToggleComplete}
+                      onAddSubTodo={onAddSubTodo}
+                      onEdit={onEditTodo}
+                      onRequestDelete={onRequestDeleteTodo}
+                    />
+                  ))}
+                </div>
+              </section>
+            );
+          })}
         </div>
       )}
     </div>

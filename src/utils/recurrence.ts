@@ -104,6 +104,30 @@ export function todayYmdUtc(): string {
   return formatYmdUtc(new Date());
 }
 
+export function normalizeRepeatInterval(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) return 1;
+  return Math.min(999, n);
+}
+
+export function computeNextDeadlineDate(
+  prevStartDate: string | null,
+  prevDueDate: string | null,
+  nextStartDate: string | null
+): string | null {
+  if (!prevDueDate) return null;
+  if (!prevStartDate || !nextStartDate) return prevDueDate;
+  const s = parseYmd(prevStartDate);
+  const d = parseYmd(prevDueDate);
+  const n = parseYmd(nextStartDate);
+  if (!s || !d || !n) return prevDueDate;
+  const sMs = Date.UTC(s.year, s.month - 1, s.day);
+  const dMs = Date.UTC(d.year, d.month - 1, d.day);
+  const nMs = Date.UTC(n.year, n.month - 1, n.day);
+  const diffMs = dMs - sMs;
+  return formatYmdUtc(new Date(nMs + diffMs));
+}
+
 export function normalizeWeekdays(raw: unknown): WeekdayCode[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<WeekdayCode>();
@@ -315,6 +339,7 @@ export function formatYearDateLabel(token: string): string {
 
 export interface RecurrenceRuleInput {
   repeatFrequency?: RepeatFrequency;
+  repeatInterval?: number;
   repeatWeekdays?: WeekdayCode[];
   repeatMonthDays?: number[];
   repeatYearMonth?: number | null;
@@ -325,6 +350,7 @@ export interface RecurrenceRuleInput {
 
 export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
   repeatFrequency: RepeatFrequency;
+  repeatInterval: number;
   repeatWeekdays: WeekdayCode[];
   repeatMonthDays: number[];
   repeatYearMonth: number | null;
@@ -343,6 +369,7 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
   if (freq === 'none') {
     return {
       repeatFrequency: 'none',
+      repeatInterval: 1,
       repeatWeekdays: [],
       repeatMonthDays: [],
       repeatYearMonth: null,
@@ -351,6 +378,8 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
       repeatEndCount: null,
     };
   }
+
+  const repeatInterval = normalizeRepeatInterval(input.repeatInterval);
 
   const endCountRaw = input.repeatEndCount;
   const repeatEndCount =
@@ -384,6 +413,7 @@ export function normalizeRecurrenceRule(input: RecurrenceRuleInput): {
 
   return {
     repeatFrequency: freq,
+    repeatInterval,
     repeatWeekdays,
     repeatMonthDays,
     repeatYearMonth,
@@ -424,17 +454,18 @@ export function computeNextRepeatDate(
     | 'repeatYearMonth'
     | 'repeatYearDay'
     | 'repeatYearDates'
-  >,
+  > & { repeatInterval?: number },
   fallbackBaseYmd?: string
 ): string | null {
   if (todo.repeatFrequency === 'none') return null;
 
+  const interval = normalizeRepeatInterval(todo.repeatInterval);
   const baseStr = todo.startDate || fallbackBaseYmd || todayYmdUtc();
   const base = parseYmd(baseStr) || parseYmd(todayYmdUtc())!;
   const baseUtc = new Date(Date.UTC(base.year, base.month - 1, base.day));
 
   if (todo.repeatFrequency === 'daily') {
-    const next = new Date(Date.UTC(base.year, base.month - 1, base.day + 1));
+    const next = new Date(Date.UTC(base.year, base.month - 1, base.day + interval));
     return formatYmdUtc(next);
   }
 
@@ -444,20 +475,42 @@ export function computeNextRepeatDate(
         ? todo.repeatWeekdays.map((code) => WEEKDAY_ORDER[code])
         : [baseUtc.getUTCDay()]
     );
-    for (let offset = 1; offset <= 7; offset++) {
+    // Remaining matching weekdays in the current week
+    const baseDow = baseUtc.getUTCDay();
+    for (let offset = 1; offset <= 6 - baseDow; offset++) {
       const candidate = new Date(Date.UTC(base.year, base.month - 1, base.day + offset));
       if (weekdayIndices.has(candidate.getUTCDay())) {
         return formatYmdUtc(candidate);
       }
     }
-    const fallback = new Date(Date.UTC(base.year, base.month - 1, base.day + 7));
+    // Otherwise jump forward `interval` weeks from the start of the current week (Sunday)
+    const weekStartOffset = -baseDow;
+    for (let d = 0; d < 7; d++) {
+      const candidate = new Date(
+        Date.UTC(base.year, base.month - 1, base.day + weekStartOffset + interval * 7 + d)
+      );
+      if (weekdayIndices.has(candidate.getUTCDay())) {
+        return formatYmdUtc(candidate);
+      }
+    }
+    const fallback = new Date(Date.UTC(base.year, base.month - 1, base.day + interval * 7));
     return formatYmdUtc(fallback);
   }
 
   if (todo.repeatFrequency === 'monthly') {
     const targetDays = todo.repeatMonthDays.length > 0 ? [...todo.repeatMonthDays].sort((a, b) => a - b) : [base.day];
-    for (let monthOffset = 0; monthOffset <= 24; monthOffset++) {
-      const totalMonths = base.year * 12 + (base.month - 1) + monthOffset;
+    // Remaining days in current month
+    const curMaxDay = daysInMonthUtc(base.year, base.month);
+    for (const desiredDay of targetDays) {
+      const clampedDay = Math.min(desiredDay, curMaxDay);
+      const candidate = new Date(Date.UTC(base.year, base.month - 1, clampedDay));
+      if (candidate.getTime() > baseUtc.getTime()) {
+        return formatYmdUtc(candidate);
+      }
+    }
+    // Otherwise advance by multiples of `interval` months
+    for (let step = 1; step <= 24; step++) {
+      const totalMonths = base.year * 12 + (base.month - 1) + step * interval;
       const year = Math.floor(totalMonths / 12);
       const month = (totalMonths % 12) + 1;
       const maxDay = daysInMonthUtc(year, month);
@@ -469,7 +522,7 @@ export function computeNextRepeatDate(
         }
       }
     }
-    const nextMonth = new Date(Date.UTC(base.year, base.month, base.day));
+    const nextMonth = new Date(Date.UTC(base.year, base.month - 1 + interval, base.day));
     return formatYmdUtc(nextMonth);
   }
 
@@ -484,8 +537,19 @@ export function computeNextRepeatDate(
         ? entries
         : [{ kind: 'date', month: base.month, day: base.day, key: `${pad2(base.month)}-${pad2(base.day)}` }];
 
-    for (let yearOffset = 0; yearOffset <= 5; yearOffset++) {
-      const year = base.year + yearOffset;
+    // First check remaining dates in the current year
+    const curYearCandidates = targetEntries
+      .map((entry) => resolveYearEntryToUtc(entry, base.year))
+      .sort((a, b) => a.getTime() - b.getTime());
+    for (const candidate of curYearCandidates) {
+      if (candidate.getTime() > baseUtc.getTime()) {
+        return formatYmdUtc(candidate);
+      }
+    }
+
+    // Otherwise jump forward by multiples of `interval` years
+    for (let step = 1; step <= 10; step++) {
+      const year = base.year + step * interval;
       const candidates = targetEntries
         .map((entry) => resolveYearEntryToUtc(entry, year))
         .sort((a, b) => a.getTime() - b.getTime());
@@ -496,7 +560,7 @@ export function computeNextRepeatDate(
       }
     }
 
-    const fallback = resolveYearEntryToUtc(targetEntries[0], base.year + 1);
+    const fallback = resolveYearEntryToUtc(targetEntries[0], base.year + interval);
     return formatYmdUtc(fallback);
   }
 
@@ -514,30 +578,32 @@ export function formatRepeatSummary(
     | 'repeatYearDates'
     | 'repeatEndCount'
     | 'repeatOccurrence'
-  >
+  > & { repeatInterval?: number }
 ): string | null {
   if (todo.repeatFrequency === 'none') return null;
 
-  let detail = '';
+  const interval = normalizeRepeatInterval(todo.repeatInterval);
+  let freqPhrase = '';
+  let qualifier = '';
+
   if (todo.repeatFrequency === 'daily') {
-    detail = 'Repeats daily';
+    freqPhrase = interval === 1 ? 'Repeats daily' : `Every ${interval} days`;
   } else if (todo.repeatFrequency === 'weekly') {
+    freqPhrase = interval === 1 ? 'Repeats weekly' : `Every ${interval} weeks`;
     if (todo.repeatWeekdays.length > 0) {
       const labels = todo.repeatWeekdays.map(
         (code) => WEEKDAY_OPTIONS.find((w) => w.code === code)?.short || code
       );
-      detail = `Repeats weekly (${labels.join(', ')})`;
-    } else {
-      detail = 'Repeats weekly';
+      qualifier = ` (${labels.join(', ')})`;
     }
   } else if (todo.repeatFrequency === 'monthly') {
+    freqPhrase = interval === 1 ? 'Repeats monthly' : `Every ${interval} months`;
     if (todo.repeatMonthDays.length > 0) {
       const unit = todo.repeatMonthDays.length === 1 ? 'day' : 'days';
-      detail = `Repeats monthly (${unit} ${todo.repeatMonthDays.join(', ')})`;
-    } else {
-      detail = 'Repeats monthly';
+      qualifier = ` (${unit} ${todo.repeatMonthDays.join(', ')})`;
     }
   } else if (todo.repeatFrequency === 'yearly') {
+    freqPhrase = interval === 1 ? 'Repeats yearly' : `Every ${interval} years`;
     const yearDates = normalizeYearDates(
       todo.repeatYearDates || [],
       todo.repeatYearMonth,
@@ -545,11 +611,11 @@ export function formatRepeatSummary(
     );
     if (yearDates.length > 0) {
       const labels = yearDates.map(formatYearDateLabel);
-      detail = `Repeats yearly (${labels.join(', ')})`;
-    } else {
-      detail = 'Repeats yearly';
+      qualifier = ` (${labels.join(', ')})`;
     }
   }
+
+  const detail = `${freqPhrase}${qualifier}`;
 
   if (todo.repeatEndCount !== null) {
     return `${detail} · #${todo.repeatOccurrence} of ${todo.repeatEndCount}`;
