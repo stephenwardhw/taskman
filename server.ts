@@ -1043,6 +1043,29 @@ async function startServer() {
     }
   });
 
+  app.get('/api/todos/:id/completion-log', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const existing = await store.getTodoById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Todo not found.' });
+        return;
+      }
+      const list = await store.getListForUser(existing.listId, req.authUser!.id);
+      if (!list) {
+        res.status(404).json({ error: 'Task list not found.' });
+        return;
+      }
+      const entries = await store.listTodoCompletionLogs(existing.id);
+      res.json({
+        seriesId: existing.repeatSeriesId || existing.id,
+        taskTitle: existing.title,
+        entries,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.delete('/api/todos/:id', requireAuth, async (req: AuthedRequest, res, next) => {
     try {
       const existing = await store.getTodoById(req.params.id);

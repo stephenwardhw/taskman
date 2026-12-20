@@ -92,6 +92,7 @@ export interface TodoItem {
   repeatEndCount: number | null;
   repeatOccurrence: number;
   repeatSpawned: boolean;
+  repeatSeriesId?: string | null;
   completed: boolean;
   completedByUserId: string | null;
   completedByName: string | null;
@@ -101,6 +102,19 @@ export interface TodoItem {
   sortOrder: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TodoCompletionLogEntry {
+  id: string;
+  listId: string;
+  seriesId: string;
+  todoId: string | null;
+  taskTitle: string;
+  occurrenceNumber: number;
+  scheduledDate: string | null;
+  completedByUserId: string | null;
+  completedByName: string;
+  completedAt: string;
 }
 
 export interface TodoTreeNode extends TodoItem {

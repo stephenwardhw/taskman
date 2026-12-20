@@ -24,6 +24,7 @@ import { BUILD_VERSION } from './buildInfo.ts';
 import { AdminConsole } from './components/AdminConsole.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { CalendarModal } from './components/CalendarModal.tsx';
+import { CompletionLogModal } from './components/CompletionLogModal.tsx';
 import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog.tsx';
 import { GroupsModal } from './components/GroupsModal.tsx';
 import { ListModal } from './components/ListModal.tsx';
@@ -131,6 +132,7 @@ export default function App() {
   const [editingList, setEditingList] = useState<TaskList | null>(null);
   const [groupsModalOpen, setGroupsModalOpen] = useState(false);
   const [calendarModalOpen, setCalendarModalOpen] = useState(false);
+  const [logTargetTodo, setLogTargetTodo] = useState<TodoItem | null>(null);
 
   // Database deletion confirmation dialogs
   const [deleteTodoTarget, setDeleteTodoTarget] = useState<TodoTreeNode | null>(null);
@@ -443,6 +445,7 @@ export default function App() {
         repeatYearDay: payload.repeatYearDay,
         repeatYearDates: payload.repeatYearDates,
         repeatEndCount: payload.repeatEndCount,
+        repeatSeriesId: payload.repeatFrequency !== 'none' ? newId : null,
         repeatOccurrence: 1,
         repeatSpawned: false,
         completed: false,
@@ -500,6 +503,7 @@ export default function App() {
           id: nextTodoId,
           startDate: nextStartDate,
           dueDate: nextDueDate,
+          repeatSeriesId: node.repeatSeriesId || node.id,
           repeatOccurrence: node.repeatOccurrence + 1,
           repeatSpawned: false,
           completed: false,
@@ -1267,6 +1271,7 @@ export default function App() {
                 setTaskModalOpen(true);
               }}
               onRequestDeleteTodo={(item) => setDeleteTodoTarget(item)}
+              onViewCompletionLog={(item) => setLogTargetTodo(item)}
             />
           ) : viewSection === 'admin' && currentUser.role === 'admin' ? (
             <AdminConsole currentUser={currentUser} apiFetch={apiFetch} isOnline={isOnline} />
@@ -1573,6 +1578,7 @@ export default function App() {
                         setTaskModalOpen(true);
                       }}
                       onRequestDelete={(item) => setDeleteTodoTarget(item)}
+                      onViewCompletionLog={(item) => setLogTargetTodo(item)}
                     />
                   ))}
                 </div>
@@ -1687,6 +1693,15 @@ export default function App() {
         isOnline={isOnline && sessionAuthenticated}
         onClose={() => setCalendarModalOpen(false)}
         onRotateToken={handleRotateIcalToken}
+      />
+
+      <CompletionLogModal
+        open={Boolean(logTargetTodo)}
+        todo={logTargetTodo}
+        allTodos={todos}
+        isOnline={isOnline && sessionAuthenticated}
+        apiFetch={apiFetch}
+        onClose={() => setLogTargetTodo(null)}
       />
 
       {/* Deletion Confirmation Dialogs */}

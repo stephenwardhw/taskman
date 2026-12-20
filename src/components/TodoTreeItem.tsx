@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Flag,
+  History,
   MoreVertical,
   Pencil,
   Plus,
@@ -25,6 +26,7 @@ interface TodoTreeItemProps {
   onAddSubTodo: (parent: TodoTreeNode) => void;
   onEdit: (node: TodoTreeNode) => void;
   onRequestDelete: (node: TodoTreeNode) => void;
+  onViewCompletionLog?: (node: TodoTreeNode) => void;
 }
 
 function formatCompactDate(ymd: string): string {
@@ -49,6 +51,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
   onAddSubTodo,
   onEdit,
   onRequestDelete,
+  onViewCompletionLog,
 }) => {
   const [expanded, setExpanded] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -56,6 +59,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
   const ownDur = formatOwnDuration(node.durationValue, node.durationUnit);
   const subtreeDur = node.subtreeDurationHours > 0 ? formatDurationHours(node.subtreeDurationHours) : null;
   const repeatText = formatRepeatSummary(node);
+  const isRepeating = node.repeatFrequency !== 'none' || Boolean(node.repeatSeriesId);
   const dueStatus = !node.completed ? getTaskDueStatus(node) : 'unscheduled';
   const priorityMeta = getPriorityMeta(node.priority);
   const hasDeadline = Boolean(node.dueDate);
@@ -74,6 +78,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
     Boolean(ownDur) ||
     hasChildren ||
     Boolean(repeatText) ||
+    Boolean(isRepeating && onViewCompletionLog) ||
     (node.completed && Boolean(node.completedByName));
 
   return (
@@ -286,56 +291,94 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
                     </span>
                   </span>
                 )}
+
+                {isRepeating && onViewCompletionLog && (
+                  <button
+                    type="button"
+                    onClick={() => onViewCompletionLog(node)}
+                    aria-label={`View completion log for ${node.title}`}
+                    className="sm:hidden inline-flex items-center gap-1 font-semibold text-blue-600 hover:text-blue-700 whitespace-nowrap"
+                  >
+                    {(!node.completed ||
+                      node.startDate ||
+                      hasDeadline ||
+                      ownDur ||
+                      hasChildren ||
+                      repeatText ||
+                      (node.completed && node.completedByName)) && (
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                    )}
+                    <History className="h-3 w-3 shrink-0" />
+                    <span>Log</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {canEdit && (
+          {(canEdit || (isRepeating && onViewCompletionLog)) && (
             <>
-              {/* Mobile compact menu toggle */}
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen((prev) => !prev)}
-                aria-expanded={mobileMenuOpen}
-                aria-label={`Actions for ${node.title}`}
-                className={`sm:hidden min-h-[32px] min-w-[30px] -mr-0.5 flex items-center justify-center rounded-lg transition-colors shrink-0 ${
-                  mobileMenuOpen
-                    ? 'bg-slate-100 text-slate-900'
-                    : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
-                }`}
-              >
-                <MoreVertical className="h-4 w-4" />
-              </button>
+              {/* Mobile compact menu toggle (edit actions only; Log is inline above) */}
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen((prev) => !prev)}
+                  aria-expanded={mobileMenuOpen}
+                  aria-label={`Actions for ${node.title}`}
+                  className={`sm:hidden min-h-[32px] min-w-[30px] -mr-0.5 flex items-center justify-center rounded-lg transition-colors shrink-0 ${
+                    mobileMenuOpen
+                      ? 'bg-slate-100 text-slate-900'
+                      : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
+                  }`}
+                >
+                  <MoreVertical className="h-4 w-4" />
+                </button>
+              )}
 
               {/* Desktop inline actions */}
               <div className="hidden sm:flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onAddSubTodo(node)}
-                  title="Add sub-task"
-                  aria-label={`Add sub-task under ${node.title}`}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-blue-50 hover:text-blue-600 transition-colors"
-                >
-                  <Plus className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onEdit(node)}
-                  title="Edit task"
-                  aria-label={`Edit ${node.title}`}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors"
-                >
-                  <Pencil className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRequestDelete(node)}
-                  title="Delete task"
-                  aria-label={`Delete ${node.title}`}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                {isRepeating && onViewCompletionLog && (
+                  <button
+                    type="button"
+                    onClick={() => onViewCompletionLog(node)}
+                    title="Completion log"
+                    aria-label={`View completion log for ${node.title}`}
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-blue-50 hover:text-blue-600 transition-colors"
+                  >
+                    <History className="h-4 w-4" />
+                  </button>
+                )}
+                {canEdit && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onAddSubTodo(node)}
+                      title="Add sub-task"
+                      aria-label={`Add sub-task under ${node.title}`}
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-blue-50 hover:text-blue-600 transition-colors"
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onEdit(node)}
+                      title="Edit task"
+                      aria-label={`Edit ${node.title}`}
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors"
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRequestDelete(node)}
+                      title="Delete task"
+                      aria-label={`Delete ${node.title}`}
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
               </div>
             </>
           )}
@@ -393,6 +436,7 @@ export const TodoTreeItem: React.FC<TodoTreeItemProps> = ({
               onAddSubTodo={onAddSubTodo}
               onEdit={onEdit}
               onRequestDelete={onRequestDelete}
+              onViewCompletionLog={onViewCompletionLog}
             />
           ))}
         </div>

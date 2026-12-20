@@ -11,6 +11,7 @@ import type {
   TaskListGroupShare,
   TaskListShare,
   TaskPriority,
+  TodoCompletionLogEntry,
   TodoItem,
   UserGroup,
   UserPublic,
@@ -113,6 +114,7 @@ export interface CreateTodoInput {
   repeatEndCount?: number | null;
   repeatOccurrence?: number;
   repeatSpawned?: boolean;
+  repeatSeriesId?: string | null;
   createdByUserId: string;
   sortOrder?: number;
 }
@@ -136,6 +138,7 @@ export interface UpdateTodoInput {
   repeatYearDay?: number | null;
   repeatYearDates?: string[];
   repeatEndCount?: number | null;
+  repeatSeriesId?: string | null;
   sortOrder?: number;
 }
 
@@ -197,6 +200,7 @@ export interface DatabaseStore {
     actorName: string | null,
     nextTodoId?: string
   ): Promise<{ todo: TodoItem | null; nextTodo: TodoItem | null }>;
+  listTodoCompletionLogs(todoId: string): Promise<TodoCompletionLogEntry[]>;
   deleteTodoCascade(todoId: string): Promise<number>;
   getStats(): Promise<{ users: number; lists: number; todos: number; completedTodos: number }>;
 }
@@ -417,6 +421,7 @@ class MySqlStore implements DatabaseStore {
         repeat_end_count INT NULL,
         repeat_occurrence INT NOT NULL DEFAULT 1,
         repeat_spawned TINYINT(1) NOT NULL DEFAULT 0,
+        repeat_series_id VARCHAR(36) NULL,
         completed TINYINT(1) NOT NULL DEFAULT 0,
         completed_by_user_id VARCHAR(36) NULL,
         completed_by_name VARCHAR(150) NULL,
@@ -427,10 +432,31 @@ class MySqlStore implements DatabaseStore {
         updated_at DATETIME NOT NULL,
         INDEX idx_todos_list (list_id),
         INDEX idx_todos_parent (parent_id),
+        INDEX idx_todos_series (repeat_series_id),
         FOREIGN KEY (list_id) REFERENCES task_lists(id) ON DELETE CASCADE,
         FOREIGN KEY (parent_id) REFERENCES todos(id) ON DELETE CASCADE,
         FOREIGN KEY (completed_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
         FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS todo_completion_logs (
+        id VARCHAR(36) PRIMARY KEY,
+        list_id VARCHAR(36) NOT NULL,
+        series_id VARCHAR(36) NOT NULL,
+        todo_id VARCHAR(36) NULL,
+        task_title VARCHAR(255) NOT NULL,
+        occurrence_number INT NOT NULL DEFAULT 1,
+        scheduled_date VARCHAR(10) NULL,
+        completed_by_user_id VARCHAR(36) NULL,
+        completed_by_name VARCHAR(150) NOT NULL,
+        completed_at DATETIME NOT NULL,
+        INDEX idx_completion_logs_series (series_id, completed_at),
+        INDEX idx_completion_logs_list (list_id),
+        FOREIGN KEY (list_id) REFERENCES task_lists(id) ON DELETE CASCADE,
+        FOREIGN KEY (todo_id) REFERENCES todos(id) ON DELETE SET NULL,
+        FOREIGN KEY (completed_by_user_id) REFERENCES users(id) ON DELETE SET NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
@@ -491,6 +517,10 @@ class MySqlStore implements DatabaseStore {
       {
         col: 'repeat_spawned',
         ddl: 'ALTER TABLE todos ADD COLUMN repeat_spawned TINYINT(1) NOT NULL DEFAULT 0 AFTER repeat_occurrence',
+      },
+      {
+        col: 'repeat_series_id',
+        ddl: 'ALTER TABLE todos ADD COLUMN repeat_series_id VARCHAR(36) NULL AFTER repeat_spawned, ADD INDEX idx_todos_series (repeat_series_id)',
       },
     ];
     for (const mig of todoMigrations) {
@@ -1083,6 +1113,7 @@ class MySqlStore implements DatabaseStore {
       repeatEndCount: row.repeat_end_count !== null && row.repeat_end_count !== undefined ? Number(row.repeat_end_count) : null,
       repeatOccurrence: row.repeat_occurrence !== null && row.repeat_occurrence !== undefined ? Math.max(1, Number(row.repeat_occurrence)) : 1,
       repeatSpawned: Boolean(row.repeat_spawned),
+      repeatSeriesId: row.repeat_series_id ? String(row.repeat_series_id) : null,
       completed: Boolean(row.completed),
       completedByUserId: row.completed_by_user_id ? String(row.completed_by_user_id) : null,
       completedByName: row.completed_by_name ? String(row.completed_by_name) : null,
@@ -1139,6 +1170,12 @@ class MySqlStore implements DatabaseStore {
         ? input.repeatOccurrence
         : 1;
     const repeatSpawned = input.repeatSpawned ? 1 : 0;
+    const repeatSeriesId =
+      input.repeatSeriesId !== undefined
+        ? input.repeatSeriesId
+        : rec.repeatFrequency !== 'none'
+          ? id
+          : null;
 
     await this.pool.query(
       `INSERT INTO todos (
@@ -1147,9 +1184,9 @@ class MySqlStore implements DatabaseStore {
         duration_value, duration_unit,
         repeat_frequency, repeat_interval, repeat_weekdays, repeat_month_days, repeat_year_month,
         repeat_year_day, repeat_year_dates, repeat_end_count, repeat_occurrence, repeat_spawned,
-        completed, completed_by_user_id, completed_by_name,
+        repeat_series_id, completed, completed_by_user_id, completed_by_name,
         completed_at, created_by_user_id, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, ?)`,
       [
         id,
         input.listId,
@@ -1173,6 +1210,7 @@ class MySqlStore implements DatabaseStore {
         rec.repeatEndCount,
         repeatOccurrence,
         repeatSpawned,
+        repeatSeriesId,
         input.createdByUserId,
         input.sortOrder ?? 0,
         ts,
@@ -1264,6 +1302,16 @@ class MySqlStore implements DatabaseStore {
       params.push(rec.repeatYearDates.length ? JSON.stringify(rec.repeatYearDates) : null);
       sets.push('repeat_end_count = ?');
       params.push(rec.repeatEndCount);
+      if (input.repeatSeriesId !== undefined) {
+        sets.push('repeat_series_id = ?');
+        params.push(input.repeatSeriesId);
+      } else if (rec.repeatFrequency !== 'none' && !existing?.repeatSeriesId) {
+        sets.push('repeat_series_id = ?');
+        params.push(todoId);
+      }
+    } else if (input.repeatSeriesId !== undefined) {
+      sets.push('repeat_series_id = ?');
+      params.push(input.repeatSeriesId);
     }
     if (input.sortOrder !== undefined) {
       sets.push('sort_order = ?');
@@ -1291,12 +1339,37 @@ class MySqlStore implements DatabaseStore {
 
     if (completed) {
       const spawn = shouldSpawnNextOccurrence(existing);
+      const seriesId =
+        existing.repeatFrequency !== 'none' || existing.repeatSeriesId
+          ? existing.repeatSeriesId || existing.id
+          : null;
       await this.pool.query(
         `UPDATE todos
-         SET completed = 1, completed_by_user_id = ?, completed_by_name = ?, completed_at = ?, repeat_spawned = ?, updated_at = ?
+         SET completed = 1, completed_by_user_id = ?, completed_by_name = ?, completed_at = ?, repeat_spawned = ?, repeat_series_id = ?, updated_at = ?
          WHERE id = ?`,
-        [actorId, actorName, ts, spawn || existing.repeatSpawned ? 1 : 0, ts, todoId]
+        [actorId, actorName, ts, spawn || existing.repeatSpawned ? 1 : 0, seriesId, ts, todoId]
       );
+
+      if (seriesId) {
+        await this.pool.query(
+          `INSERT INTO todo_completion_logs (
+            id, list_id, series_id, todo_id, task_title, occurrence_number,
+            scheduled_date, completed_by_user_id, completed_by_name, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            crypto.randomUUID(),
+            existing.listId,
+            seriesId,
+            existing.id,
+            existing.title,
+            existing.repeatOccurrence,
+            existing.startDate,
+            actorId,
+            actorName || 'Unknown user',
+            ts,
+          ]
+        );
+      }
 
       if (spawn) {
         const nextDate = computeNextRepeatDate(existing);
@@ -1324,6 +1397,7 @@ class MySqlStore implements DatabaseStore {
           repeatEndCount: existing.repeatEndCount,
           repeatOccurrence: existing.repeatOccurrence + 1,
           repeatSpawned: false,
+          repeatSeriesId: seriesId,
           createdByUserId: existing.createdByUserId || actorId || '',
           sortOrder: existing.sortOrder,
         });
@@ -1339,6 +1413,62 @@ class MySqlStore implements DatabaseStore {
 
     const updated = await this.getTodoById(todoId);
     return { todo: updated, nextTodo };
+  }
+
+  async listTodoCompletionLogs(todoId: string): Promise<TodoCompletionLogEntry[]> {
+    const target = await this.getTodoById(todoId);
+    if (!target) return [];
+    const seriesId = target.repeatSeriesId || target.id;
+    const [rows] = await this.pool.query<mysql.RowDataPacket[]>(
+      `SELECT id, list_id, series_id, todo_id, task_title, occurrence_number,
+              scheduled_date, completed_by_user_id, completed_by_name, completed_at
+       FROM todo_completion_logs
+       WHERE series_id = ?
+       ORDER BY completed_at DESC`,
+      [seriesId]
+    );
+    const entries: TodoCompletionLogEntry[] = rows.map((r) => ({
+      id: String(r.id),
+      listId: String(r.list_id),
+      seriesId: String(r.series_id),
+      todoId: r.todo_id ? String(r.todo_id) : null,
+      taskTitle: String(r.task_title),
+      occurrenceNumber: Math.max(1, Number(r.occurrence_number ?? 1)),
+      scheduledDate: r.scheduled_date ? String(r.scheduled_date) : null,
+      completedByUserId: r.completed_by_user_id ? String(r.completed_by_user_id) : null,
+      completedByName: String(r.completed_by_name || 'Unknown user'),
+      completedAt: fromDbDate(r.completed_at),
+    }));
+
+    // Include legacy completed occurrences created before todo_completion_logs existed
+    const loggedTodoIds = new Set(entries.map((e) => e.todoId).filter(Boolean) as string[]);
+    const allInList = await this.listTodosByListIds([target.listId]);
+    for (const item of allInList) {
+      if (!item.completed || !item.completedAt || loggedTodoIds.has(item.id)) continue;
+      const matchesSeries =
+        item.id === target.id ||
+        (item.repeatSeriesId && item.repeatSeriesId === seriesId) ||
+        (!item.repeatSeriesId &&
+          target.repeatFrequency !== 'none' &&
+          item.repeatFrequency !== 'none' &&
+          item.parentId === target.parentId &&
+          item.title === target.title);
+      if (matchesSeries) {
+        entries.push({
+          id: `legacy-${item.id}`,
+          listId: item.listId,
+          seriesId,
+          todoId: item.id,
+          taskTitle: item.title,
+          occurrenceNumber: item.repeatOccurrence,
+          scheduledDate: item.startDate,
+          completedByUserId: item.completedByUserId,
+          completedByName: item.completedByName || 'Unknown user',
+          completedAt: item.completedAt,
+        });
+      }
+    }
+    return entries.sort((a, b) => b.completedAt.localeCompare(a.completedAt));
   }
 
   async deleteTodoCascade(todoId: string): Promise<number> {
@@ -1407,6 +1537,7 @@ interface LocalStoreData {
     permission: SharePermission;
   }>;
   todos: TodoItem[];
+  completionLogs: TodoCompletionLogEntry[];
 }
 
 class LocalFileStore implements DatabaseStore {
@@ -1423,6 +1554,7 @@ class LocalFileStore implements DatabaseStore {
     taskListShares: [],
     taskListGroupShares: [],
     todos: [],
+    completionLogs: [],
   };
 
   constructor(mysqlConfigured: boolean) {
@@ -1446,6 +1578,7 @@ class LocalFileStore implements DatabaseStore {
           taskListShares: parsed.taskListShares || [],
           taskListGroupShares: parsed.taskListGroupShares || [],
           todos: parsed.todos || [],
+          completionLogs: parsed.completionLogs || [],
         };
       } catch {
         this.save();
@@ -1821,6 +1954,7 @@ class LocalFileStore implements DatabaseStore {
     this.data.taskListShares = this.data.taskListShares.filter((s) => s.listId !== listId);
     this.data.taskListGroupShares = this.data.taskListGroupShares.filter((s) => s.listId !== listId);
     this.data.todos = this.data.todos.filter((t) => t.listId !== listId);
+    this.data.completionLogs = this.data.completionLogs.filter((c) => c.listId !== listId);
     this.save();
     return true;
   }
@@ -1932,6 +2066,7 @@ class LocalFileStore implements DatabaseStore {
       repeatEndCount: t.repeatEndCount ?? null,
       repeatOccurrence: t.repeatOccurrence && t.repeatOccurrence >= 1 ? t.repeatOccurrence : 1,
       repeatSpawned: Boolean(t.repeatSpawned),
+      repeatSeriesId: t.repeatSeriesId ?? null,
       createdByName: creatorName ?? t.createdByName,
     };
   }
@@ -1965,8 +2100,15 @@ class LocalFileStore implements DatabaseStore {
       repeatYearDates: input.repeatYearDates,
       repeatEndCount: input.repeatEndCount,
     });
+    const newId = input.id || crypto.randomUUID();
+    const repeatSeriesId =
+      input.repeatSeriesId !== undefined
+        ? input.repeatSeriesId
+        : rec.repeatFrequency !== 'none'
+          ? newId
+          : null;
     const item: TodoItem = {
-      id: input.id || crypto.randomUUID(),
+      id: newId,
       listId: input.listId,
       parentId: input.parentId,
       title: input.title.trim(),
@@ -1988,6 +2130,7 @@ class LocalFileStore implements DatabaseStore {
       repeatEndCount: rec.repeatEndCount,
       repeatOccurrence: input.repeatOccurrence && input.repeatOccurrence >= 1 ? input.repeatOccurrence : 1,
       repeatSpawned: Boolean(input.repeatSpawned),
+      repeatSeriesId,
       completed: false,
       completedByUserId: null,
       completedByName: null,
@@ -2044,6 +2187,13 @@ class LocalFileStore implements DatabaseStore {
       t.repeatYearDay = rec.repeatYearDay;
       t.repeatYearDates = rec.repeatYearDates;
       t.repeatEndCount = rec.repeatEndCount;
+      if (input.repeatSeriesId !== undefined) {
+        t.repeatSeriesId = input.repeatSeriesId;
+      } else if (rec.repeatFrequency !== 'none' && !t.repeatSeriesId) {
+        t.repeatSeriesId = t.id;
+      }
+    } else if (input.repeatSeriesId !== undefined) {
+      t.repeatSeriesId = input.repeatSeriesId;
     }
     if (input.sortOrder !== undefined) t.sortOrder = input.sortOrder;
     t.updatedAt = nowIso();
@@ -2066,12 +2216,32 @@ class LocalFileStore implements DatabaseStore {
 
     if (completed) {
       const spawn = shouldSpawnNextOccurrence(normalized);
+      const seriesId =
+        normalized.repeatFrequency !== 'none' || normalized.repeatSeriesId
+          ? normalized.repeatSeriesId || normalized.id
+          : null;
       t.completed = true;
       t.completedByUserId = actorId;
       t.completedByName = actorName;
       t.completedAt = ts;
       t.repeatSpawned = spawn || normalized.repeatSpawned;
+      t.repeatSeriesId = seriesId;
       t.updatedAt = ts;
+
+      if (seriesId) {
+        this.data.completionLogs.push({
+          id: crypto.randomUUID(),
+          listId: normalized.listId,
+          seriesId,
+          todoId: normalized.id,
+          taskTitle: normalized.title,
+          occurrenceNumber: normalized.repeatOccurrence,
+          scheduledDate: normalized.startDate,
+          completedByUserId: actorId,
+          completedByName: actorName || 'Unknown user',
+          completedAt: ts,
+        });
+      }
 
       if (spawn) {
         const nextDate = computeNextRepeatDate(normalized);
@@ -2099,6 +2269,7 @@ class LocalFileStore implements DatabaseStore {
           repeatEndCount: normalized.repeatEndCount,
           repeatOccurrence: normalized.repeatOccurrence + 1,
           repeatSpawned: false,
+          repeatSeriesId: seriesId,
           createdByUserId: normalized.createdByUserId || actorId || '',
           sortOrder: normalized.sortOrder,
         });
@@ -2115,6 +2286,47 @@ class LocalFileStore implements DatabaseStore {
     }
 
     return { todo: await this.getTodoById(todoId), nextTodo };
+  }
+
+  async listTodoCompletionLogs(todoId: string): Promise<TodoCompletionLogEntry[]> {
+    const target = await this.getTodoById(todoId);
+    if (!target) return [];
+    const seriesId = target.repeatSeriesId || target.id;
+    const entries = this.data.completionLogs
+      .filter((c) => c.seriesId === seriesId)
+      .map((c) => ({ ...c }));
+
+    const loggedTodoIds = new Set(entries.map((e) => e.todoId).filter(Boolean) as string[]);
+    for (const raw of this.data.todos) {
+      if (raw.listId !== target.listId || !raw.completed || !raw.completedAt || loggedTodoIds.has(raw.id)) {
+        continue;
+      }
+      const item = this.normalizeLocalTodo(raw, null);
+      const matchesSeries =
+        item.id === target.id ||
+        (item.repeatSeriesId && item.repeatSeriesId === seriesId) ||
+        (!item.repeatSeriesId &&
+          target.repeatFrequency !== 'none' &&
+          item.repeatFrequency !== 'none' &&
+          item.parentId === target.parentId &&
+          item.title === target.title);
+      if (matchesSeries) {
+        entries.push({
+          id: `legacy-${item.id}`,
+          listId: item.listId,
+          seriesId,
+          todoId: item.id,
+          taskTitle: item.title,
+          occurrenceNumber: item.repeatOccurrence,
+          scheduledDate: item.startDate,
+          completedByUserId: item.completedByUserId,
+          completedByName: item.completedByName || 'Unknown user',
+          completedAt: item.completedAt || raw.completedAt,
+        });
+      }
+    }
+
+    return entries.sort((a, b) => b.completedAt.localeCompare(a.completedAt));
   }
 
   async deleteTodoCascade(todoId: string): Promise<number> {

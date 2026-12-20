@@ -36,6 +36,7 @@ interface OverviewPageProps {
   onAddSubTodo: (parent: TodoTreeNode) => void;
   onEditTodo: (todo: TodoTreeNode) => void;
   onRequestDeleteTodo: (todo: TodoTreeNode) => void;
+  onViewCompletionLog: (todo: TodoTreeNode) => void;
 }
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
@@ -51,6 +52,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   onAddSubTodo,
   onEditTodo,
   onRequestDeleteTodo,
+  onViewCompletionLog,
 }) => {
   const [includeCompleted, setIncludeCompleted] = useState(false);
   const [dueOrOverdueOnly, setDueOrOverdueOnly] = useState(true);
@@ -489,6 +491,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                   onAddSubTodo={onAddSubTodo}
                   onEdit={onEditTodo}
                   onRequestDelete={onRequestDeleteTodo}
+                  onViewCompletionLog={onViewCompletionLog}
                 />
               </div>
             );
@@ -565,6 +568,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       onAddSubTodo={onAddSubTodo}
                       onEdit={onEditTodo}
                       onRequestDelete={onRequestDeleteTodo}
+                      onViewCompletionLog={onViewCompletionLog}
                     />
                   ))}
                 </div>
