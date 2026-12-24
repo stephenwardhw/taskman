@@ -16,8 +16,11 @@ module.exports = {
       autorestart: true,
       watch: false,
       max_memory_restart: '512M',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss.SSS Z',
+      merge_logs: true,
       env: {
         NODE_ENV: 'production',
+        PM2_MANAGED_TIMESTAMPS: 'true',
       },
     },
   ],

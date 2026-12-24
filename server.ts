@@ -8,8 +8,19 @@ import { createServer as createViteServer } from 'vite';
 import { collectDescendantIds, createDatabaseStore, seedStarterWorkspace } from './server/db.ts';
 import type { DatabaseStore } from './server/db.ts';
 import { buildUserIcsFeed } from './server/ical.ts';
+import { createRequestLogger, installConsoleTimestamps } from './server/logger.ts';
+import type { LoggedRequest } from './server/logger.ts';
 import { getSmtpStatus, sendPasswordResetEmail, sendTestEmail } from './server/mailer.ts';
-import { evaluateVpnAccess, generateToken, hashPassword, hashToken, verifyPassword } from './server/security.ts';
+import {
+  evaluateVpnAccess,
+  extractClientIp,
+  generateToken,
+  hashPassword,
+  hashToken,
+  isTrustedProxySocket,
+  resolveTrustProxyConfig,
+  verifyPassword,
+} from './server/security.ts';
 import type {
   DurationUnit,
   RepeatFrequency,
@@ -23,7 +34,9 @@ import type {
 import { normalizeRecurrenceRule } from './src/utils/recurrence.ts';
 import { normalizePriority } from './src/utils/taskTree.ts';
 
-interface AuthedRequest extends Request {
+installConsoleTimestamps();
+
+interface AuthedRequest extends LoggedRequest {
   authUser?: UserPublic;
   authTokenHash?: string;
 }
@@ -43,8 +56,13 @@ function resolveAppBaseUrl(req: Request): string {
   if (configured && configured !== 'MY_APP_URL') {
     return configured.replace(/\/+$/, '');
   }
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
-  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
+  const trustedPeer = isTrustedProxySocket(req);
+  const proto = trustedPeer
+    ? (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http'
+    : req.protocol || 'http';
+  const host = trustedPeer
+    ? (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000'
+    : req.get('host') || 'localhost:3000';
   return `${proto}://${host}`;
 }
 
@@ -53,11 +71,16 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
   const appVersion = readPackageVersion();
+  const trustProxyConfig = resolveTrustProxyConfig();
 
-  if (process.env.TRUST_PROXY !== 'false') {
-    app.set('trust proxy', true);
+  app.set('trust proxy', trustProxyConfig.expressValue);
+  if (trustProxyConfig.invalidEntries.length > 0) {
+    console.warn(
+      `[taskman][proxy] Ignored invalid trusted proxy entries: ${trustProxyConfig.invalidEntries.join(', ')}`
+    );
   }
 
+  app.use(createRequestLogger());
   app.use(express.json({ limit: '1mb' }));
 
   const SESSION_COOKIE_NAME = 'taskman_session';
@@ -81,6 +104,7 @@ async function startServer() {
   };
 
   const isHttpsRequest = (req: Request): boolean => {
+    if (!isTrustedProxySocket(req)) return req.secure;
     const xfp = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim().toLowerCase();
     return req.secure || xfp === 'https';
   };
@@ -133,8 +157,9 @@ async function startServer() {
     if (typeof origin === 'string' && origin) {
       try {
         const originHost = new URL(origin).host;
-        const expectedHost =
-          (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || '';
+        const expectedHost = isTrustedProxySocket(req)
+          ? (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || ''
+          : req.get('host') || '';
         return Boolean(expectedHost && originHost === expectedHost);
       } catch {
         return false;
@@ -216,14 +241,16 @@ async function startServer() {
     });
   });
 
-  app.get('/api/auth/status', async (req, res, next) => {
+  app.get('/api/auth/status', async (req: LoggedRequest, res, next) => {
     try {
       const count = await store.countUsers();
       let user: UserPublic | null = null;
       const { token } = extractSessionToken(req);
       if (token) {
         user = await store.getSessionUser(hashToken(token));
-        if (!user) {
+        if (user) {
+          req.logClientId = user.id;
+        } else {
           clearSessionCookie(req, res);
         }
       }
@@ -238,7 +265,7 @@ async function startServer() {
   });
 
   // One-time First-Run Admin Bootstrap
-  app.post('/api/auth/bootstrap-admin', async (req, res, next) => {
+  app.post('/api/auth/bootstrap-admin', async (req: LoggedRequest, res, next) => {
     try {
       const count = await store.countUsers();
       if (count > 0) {
@@ -270,9 +297,10 @@ async function startServer() {
         adminUser.id,
         hashToken(rawToken),
         expiresAt,
-        req.ip || '',
+        extractClientIp(req),
         req.headers['user-agent'] || ''
       );
+      req.logClientId = adminUser.id;
 
       setSessionCookie(req, res, rawToken);
       res.status(201).json({ token: rawToken, user: adminUser });
@@ -281,7 +309,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/register', async (req, res, next) => {
+  app.post('/api/auth/register', async (req: LoggedRequest, res, next) => {
     try {
       const count = await store.countUsers();
       if (count === 0) {
@@ -317,9 +345,10 @@ async function startServer() {
         user.id,
         hashToken(rawToken),
         expiresAt,
-        req.ip || '',
+        extractClientIp(req),
         req.headers['user-agent'] || ''
       );
+      req.logClientId = user.id;
 
       setSessionCookie(req, res, rawToken);
       res.status(201).json({ token: rawToken, user });
@@ -328,7 +357,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/login', async (req, res, next) => {
+  app.post('/api/auth/login', async (req: LoggedRequest, res, next) => {
     try {
       const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -354,9 +383,10 @@ async function startServer() {
         userRecord.id,
         hashToken(rawToken),
         expiresAt,
-        req.ip || '',
+        extractClientIp(req),
         req.headers['user-agent'] || ''
       );
+      req.logClientId = userRecord.id;
 
       setSessionCookie(req, res, rawToken);
       res.json({ token: rawToken, user: updated });
@@ -1086,13 +1116,14 @@ async function startServer() {
   });
 
   // Personal iCal Subscription Feed
-  app.get('/api/ical/:token/tasks.ics', async (req, res, next) => {
+  app.get('/api/ical/:token/tasks.ics', async (req: LoggedRequest, res, next) => {
     try {
       const user = await store.getUserByIcalToken(req.params.token);
       if (!user) {
         res.status(404).send('Invalid or expired calendar feed token.');
         return;
       }
+      req.logClientId = user.id;
       const lists = await store.listAccessibleLists(user.id);
       const todos = await store.listTodosByListIds(lists.map((l) => l.id));
       const ics = buildUserIcsFeed(user, lists, todos);
@@ -1247,7 +1278,9 @@ async function startServer() {
   }
 
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`[taskman] v${appVersion} listening on http://0.0.0.0:${port}`);
+    console.log(
+      `[taskman] v${appVersion} listening on http://0.0.0.0:${port} (trustProxy=${trustProxyConfig.label})`
+    );
   });
 }
 

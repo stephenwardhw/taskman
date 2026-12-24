@@ -133,6 +133,7 @@ export interface VpnStatus {
   reason: string;
   configuredCidrs: string[];
   headerConfigured: boolean;
+  trustedProxy?: string;
 }
 
 export interface SystemHealth {

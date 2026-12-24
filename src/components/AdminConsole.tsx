@@ -281,6 +281,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({ currentUser, apiFetc
               <dt className="text-slate-500">Your Client IP</dt>
               <dd className="font-mono text-slate-900">{overview.vpn.clientIp}</dd>
             </div>
+            {overview.vpn.trustedProxy && (
+              <div className="flex justify-between gap-4">
+                <dt className="text-slate-500">Trusted Proxy</dt>
+                <dd className="font-mono text-right text-slate-900 break-all">{overview.vpn.trustedProxy}</dd>
+              </div>
+            )}
             <div>
               <dt className="text-slate-500">Allowed VPN CIDRs</dt>
               <dd className="mt-1 font-mono text-[11px] text-slate-700 break-all">
